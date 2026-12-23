@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = ["crates/mpv-engine", "crates/playnow"]
+
+[workspace.package]
+edition = "2024"
+license = "GPL-3.0-only"
+
+[workspace.dependencies]
+anyhow = "1"
+env_logger = "0.11"
+futures = "0.3"
+image = "0.25"
+libc = "0.2"
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+smallvec = "1"
+tokio = { version = "1", features = ["rt-multi-thread"] }
+gpui = "0.3"
+gpui_platform = "0.3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
