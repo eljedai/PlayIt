@@ -5,6 +5,8 @@
 
 mod app;
 mod controls;
+#[cfg(test)]
+mod headless_ui;
 mod overlays;
 mod snapshot;
 mod torrent;

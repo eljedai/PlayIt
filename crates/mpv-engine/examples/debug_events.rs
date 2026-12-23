@@ -35,6 +35,20 @@ fn main() {
                     if frames <= 3 || frames % 20 == 0 {
                         println!("frame #{frames}: {}x{}", f.width, f.height);
                     }
+                    if frames == 10 {
+                        println!("--- pixel dump frame #10 (B,G,R) ---");
+                        for y in [0u32, 100, 240, 300, 400, 460, 470, 475, 479] {
+                            let mut row = String::new();
+                            for x in [53u32, 160, 266, 373, 480, 586] {
+                                let o = ((y * f.width + x) * 4) as usize;
+                                row.push_str(&format!(
+                                    "({x},{y})=[{},{},{}] ",
+                                    f.data[o], f.data[o + 1], f.data[o + 2]
+                                ));
+                            }
+                            println!("{row}");
+                        }
+                    }
                 }
                 Event::StateChanged => state_changes += 1,
                 Event::FileLoaded => println!(">> FILE_LOADED"),

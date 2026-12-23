@@ -74,8 +74,24 @@ cargo build --release
 cargo test --workspace
 ```
 
-Incluye pruebas de integración del motor (reproducción, pistas, seek, aspect)
-y un prueba end-to-end de torrents (siembra local + servidor HTTP con Range).
+Incluye pruebas de integración del motor (reproducción, pistas, seek, aspect),
+una prueba end-to-end de torrents (siembra local + servidor HTTP con Range) y
+una prueba de UI **headless** (`renders_player_ui_offscreen`): crea el
+`PlayerView` en un contexto de GPUI sin ventana visible, lo reproduce con el
+motor real, rasteriza off-screen con el renderer wgpu y guarda un PNG en
+`target/tmp/ui-headless.png` (requiere un adaptador GPU; con
+`PLAYNOW_NO_VIDEO=1` captura el estado vacío).
+
+## Limitaciones conocidas
+
+- El render es **software** (`vo=libmpv`, formato `bgr0`): en 4K/HEVC el uso de
+  CPU es mayor que con un renderizador GPU.
+- YouTube requiere `yt-dlp` instalado.
+- El streaming de torrents sirve el **archivo mayor** del torrent (casi siempre
+  el vídeo); la selección de pista se hace una vez reproducido.
+- En patrones sintéticos muy saturados (p. ej. `testsrc2`) el conversor de color
+  de mpv puede desplazar ligeramente los colores; en contenido real no se
+  aprecia.
 
 ## Arquitectura
 

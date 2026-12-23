@@ -27,3 +27,6 @@ tokio.workspace = true
 
 [dev-dependencies]
 env_logger.workspace = true
+# Headless UI smoke test: real text shaping + offscreen wgpu rendering.
+gpui = { workspace = true, features = ["test-support"] }
+gpui_renderer_wgpu = { workspace = true, features = ["test-support"] }

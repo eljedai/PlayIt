@@ -20,6 +20,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "macro
 librqbit = "9"
 gpui = "0.3"
 gpui_platform = "0.3"
+gpui_renderer_wgpu = "0.3"
 
 [profile.release]
 lto = "thin"
