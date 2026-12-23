@@ -10,7 +10,7 @@ use gpui::prelude::*;
 use gpui::*;
 use mpv_engine::{Event, Player, State, TrackKind, VideoFrame};
 
-use crate::youtube;
+use crate::{torrent, youtube};
 
 /// Events delivered to the UI thread. The engine forwards [`Event`]s through
 /// the same channel as a low-frequency tick (for control auto-hide / toast
@@ -322,10 +322,8 @@ impl PlayerView {
     }
 
     fn load_torrent(&mut self, source: &str) {
-        // Torrent streaming is not wired up yet; surface a clear message.
-        self.set_toast(format!(
-            "Torrents aún no están disponibles ({source}). Usa un archivo o una URL."
-        ));
+        self.set_toast("Resolviendo torrent…".to_string());
+        torrent::load(source, self.player.clone(), self.ui_tx.clone());
     }
 
     pub(crate) fn open_url_dialog(&mut self, cx: &mut Context<Self>) {

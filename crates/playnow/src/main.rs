@@ -7,6 +7,7 @@ mod app;
 mod controls;
 mod overlays;
 mod snapshot;
+mod torrent;
 mod youtube;
 
 use app::{PlayerView, UiEvent};
