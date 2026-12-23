@@ -1,0 +1,412 @@
+//! Overlay panels (tracks, help, stats, URL dialog, file browser) and toasts.
+//! Rendering lives here as `impl PlayerView` methods.
+
+use gpui::prelude::*;
+use gpui::*;
+use mpv_engine::{Track, TrackKind};
+
+use crate::app::{Overlay, PlayerView};
+
+impl PlayerView {
+    pub(crate) fn render_overlay(
+        &self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match self.overlay {
+            Some(Overlay::Url) => self.render_url_dialog(cx),
+            Some(Overlay::FileBrowser) => self.render_file_browser(cx),
+            Some(Overlay::Tracks) => self.render_tracks(cx),
+            Some(Overlay::Help) => self.render_help(cx),
+            Some(Overlay::Stats) => self.render_stats(cx),
+            None => div().into_any_element(),
+        }
+    }
+
+    pub(crate) fn render_toast(&self) -> AnyElement {
+        let Some((msg, _)) = &self.toast else {
+            return div().into_any_element();
+        };
+        div()
+            .absolute()
+            .top_4()
+            .left_0()
+            .right_0()
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .px_4()
+                    .py_2()
+                    .rounded(px(6.0))
+                    .bg(black().opacity(0.8))
+                    .text_color(white())
+                    .text_sm()
+                    .child(msg.clone()),
+            )
+            .into_any_element()
+    }
+
+    // -- URL dialog ---------------------------------------------------------
+
+    fn render_url_dialog(&self, _cx: &mut Context<Self>) -> AnyElement {
+        overlay_shell(
+            "Abrir URL / YouTube / torrent",
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(4.0))
+                        .bg(rgb(0x2a2a2a))
+                        .border_1()
+                        .border_color(rgb(0x3b82f6))
+                        .text_color(white())
+                        .font_family("monospace")
+                        .child(format!("{}▏", self.url_buffer)),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(0x9a9a9a))
+                        .child("Enter para abrir · Backspace borra · Esc cancela"),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(0x9a9a9a))
+                        .child("Acepta rutas locales, http(s), youtube.com/youtu.be y magnets/.torrent"),
+                ),
+        )
+    }
+
+    // -- File browser -------------------------------------------------------
+
+    fn render_file_browser(&self, _cx: &mut Context<Self>) -> AnyElement {
+        let Some(fb) = &self.file_browser else {
+            return div().into_any_element();
+        };
+
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(fb.entries.len());
+        for (i, entry) in fb.entries.iter().enumerate() {
+            let selected = i == fb.selected;
+            let icon = if entry.is_dir { "📁" } else { "🎬" };
+            let name = if entry.is_dir {
+                format!("{}/", entry.name)
+            } else {
+                entry.name.clone()
+            };
+            rows.push(
+                div()
+                    .id(format!("fb-{i}"))
+                    .px_3()
+                    .py_1()
+                    .flex()
+                    .gap_2()
+                    .cursor_pointer()
+                    .when(selected, |d| d.bg(rgb(0x2d4a63)))
+                    .hover(|s| s.bg(rgb(0x333333)))
+                    .child(icon)
+                    .child(div().flex_1().child(name))
+                    .into_any_element(),
+            );
+        }
+
+        overlay_shell(
+            &fb.path.display().to_string(),
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .id("fb-list")
+                        .max_h(px(360.0))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .children(rows),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(0x9a9a9a))
+                        .child("↑/↓ navegar · Enter abrir/carpeta · Backspace subir · Esc cancela"),
+                ),
+        )
+    }
+
+    // -- Tracks -------------------------------------------------------------
+
+    fn render_tracks(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut sections: Vec<AnyElement> = Vec::new();
+
+        for (kind, title) in [
+            (TrackKind::Video, "Pista de video"),
+            (TrackKind::Audio, "Pista de audio"),
+            (TrackKind::Subtitle, "Subtítulos"),
+        ] {
+            let tracks: Vec<&Track> = self
+                .state
+                .tracks
+                .iter()
+                .filter(|t| t.kind == kind)
+                .collect();
+            if tracks.is_empty() {
+                continue;
+            }
+
+            let selected_id = self.selected_id(kind);
+            let mut rows: Vec<AnyElement> = Vec::new();
+
+            // Audio/subtitle can be disabled; video always has one.
+            if kind != TrackKind::Video {
+                rows.push(self.track_row(
+                    kind,
+                    0,
+                    "Ninguno",
+                    None,
+                    selected_id == 0,
+                    cx,
+                ));
+            }
+            for t in &tracks {
+                rows.push(self.track_row(
+                    kind,
+                    t.id,
+                    &track_label(t),
+                    t.codec.as_deref(),
+                    selected_id == t.id,
+                    cx,
+                ));
+            }
+
+            sections.push(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0x9ecbff))
+                            .child(title),
+                    )
+                    .children(rows)
+                    .into_any_element(),
+            );
+        }
+
+        let body = if sections.is_empty() {
+            div()
+                .text_color(rgb(0x9a9a9a))
+                .child("No hay pistas disponibles.")
+                .into_any_element()
+        } else {
+            div().flex().flex_col().gap_3().children(sections).into_any_element()
+        };
+
+        overlay_shell("Pistas", body)
+    }
+
+    fn selected_id(&self, kind: TrackKind) -> i64 {
+        match kind {
+            TrackKind::Video => self.state.vid,
+            TrackKind::Audio => self.state.aid,
+            TrackKind::Subtitle => self.state.sid,
+        }
+    }
+
+    fn track_row(
+        &self,
+        kind: TrackKind,
+        id: i64,
+        label: &str,
+        codec: Option<&str>,
+        selected: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .id(format!("track-{kind:?}-{id}"))
+            .px_3()
+            .py_1()
+            .flex()
+            .items_center()
+            .gap_2()
+            .rounded(px(4.0))
+            .cursor_pointer()
+            .when(selected, |d| d.bg(rgb(0x2d4a63)))
+            .hover(|s| s.bg(rgb(0x333333)))
+            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                this.select_track(kind, id, cx);
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .text_color(if selected {
+                        rgba(0xffffff)
+                    } else {
+                        rgba(0xd0d0d0)
+                    })
+                    .child(label.to_string()),
+            )
+            .when_some(codec, |d, codec| {
+                d.child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(0x8a8a8a))
+                        .child(codec.to_string()),
+                )
+            })
+            .into_any_element()
+    }
+
+    // -- Help ---------------------------------------------------------------
+
+    fn render_help(&self, _cx: &mut Context<Self>) -> AnyElement {
+        const KEYS: [(&str, &str); 19] = [
+            ("Espacio", "Reproducir / pausar"),
+            ("← / →", "Retroceder / avanzar 5 s"),
+            ("↑ / ↓", "Volumen ±5%"),
+            ("M", "Silenciar"),
+            ("F", "Pantalla completa"),
+            ("S", "Captura (PNG)"),
+            ("T", "Seleccionar pistas"),
+            ("O", "Abrir archivo"),
+            ("U", "Abrir URL / YouTube / torrent"),
+            ("A", "Cambiar relación de aspecto"),
+            ("+ / =", "Zoom +"),
+            ("-", "Zoom −"),
+            (", / .", "Frame atrás / adelante"),
+            ("[ / ]", "Velocidad − / +"),
+            ("Backspace", "Velocidad 1x"),
+            ("I", "Estadísticas"),
+            ("?", "Esta ayuda"),
+            ("Q", "Salir"),
+            ("Esc", "Cerrar overlay"),
+        ];
+
+        let rows: Vec<AnyElement> = KEYS
+            .iter()
+            .map(|(key, desc)| {
+                div()
+                    .flex()
+                    .gap_3()
+                    .child(
+                        div()
+                            .w(px(110.0))
+                            .text_color(rgb(0x9ecbff))
+                            .child(key.to_string()),
+                    )
+                    .child(div().flex_1().child(desc.to_string()))
+                    .into_any_element()
+            })
+            .collect();
+
+        overlay_shell("Ayuda — atajos de teclado", div().flex().flex_col().gap_1().children(rows))
+    }
+
+    // -- Stats --------------------------------------------------------------
+
+    fn render_stats(&self, _cx: &mut Context<Self>) -> AnyElement {
+        let s = &self.state;
+        let res = if s.video_width > 0 {
+            format!("{}x{}", s.video_width, s.video_height)
+        } else {
+            "—".to_string()
+        };
+        let fps = s
+            .container_fps
+            .map(|f| format!("{f:.3}"))
+            .unwrap_or_else(|| "—".to_string());
+
+        let rows: Vec<(&str, String)> = vec![
+            ("Resolución", res),
+            ("FPS", fps),
+            ("Video", s.video_codec.clone().unwrap_or_else(|| "—".into())),
+            ("Audio", s.audio_codec.clone().unwrap_or_else(|| "—".into())),
+            ("Velocidad", format!("{:.2}x", s.speed)),
+            ("Volumen", format!("{:.0}{}%", s.volume, if s.mute { " (mudo)" } else { "" })),
+            ("Zoom", format!("{:.2}", s.zoom)),
+            (
+                "Aspecto",
+                s.aspect_override.clone().unwrap_or_else(|| "auto".into()),
+            ),
+            (
+                "Posición",
+                format!("{:.1}s", s.time_pos.unwrap_or(0.0)),
+            ),
+            (
+                "Duración",
+                s.duration.map(|d| format!("{d:.1}s")).unwrap_or_else(|| "—".into()),
+            ),
+        ];
+
+        let row_elems: Vec<AnyElement> = rows
+            .into_iter()
+            .map(|(k, v)| {
+                div()
+                    .flex()
+                    .gap_3()
+                    .child(div().w(px(110.0)).text_color(rgb(0x9ecbff)).child(k))
+                    .child(div().flex_1().child(v))
+                    .into_any_element()
+            })
+            .collect();
+
+        overlay_shell("Estadísticas", div().flex().flex_col().gap_1().children(row_elems))
+    }
+}
+
+/// Human-readable label for a track: title, else lang, else "#index".
+fn track_label(t: &Track) -> String {
+    if let Some(title) = &t.title {
+        if !title.is_empty() {
+            return title.clone();
+        }
+    }
+    if let Some(lang) = &t.lang {
+        if !lang.is_empty() {
+            return lang.clone();
+        }
+    }
+    format!("Pista #{}", t.index + 1)
+}
+
+/// A shared modal shell: dimmed backdrop + centered panel.
+fn overlay_shell(title: &str, body: impl IntoElement) -> AnyElement {
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(black().opacity(0.5))
+        .child(
+            div()
+                .w(px(560.0))
+                .max_h(px(520.0))
+                .flex()
+                .flex_col()
+                .gap_3()
+                .p_4()
+                .rounded(px(8.0))
+                .bg(rgb(0x1e1e1e))
+                .text_color(white())
+                .child(
+                    div()
+                        .text_lg()
+                        .font_weight(FontWeight::BOLD)
+                        .child(title.to_string()),
+                )
+                .child(body),
+        )
+        .into_any_element()
+}
