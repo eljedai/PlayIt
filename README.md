@@ -1,0 +1,103 @@
+# PlayNow
+
+Reproductor multimedia para **Linux** escrito en **Rust** con UI en **GPUI** y
+motor de reproducción vía **libmpv**. Reproduce prácticamente cualquier
+archivo o stream, con selección de pistas, captura, avance frame a frame,
+zoom, relación de aspecto, YouTube y torrents.
+
+## Características
+
+- **Cualquier formato**: todo lo que soporte mpv/ffmpeg (Matroska, MP4, AVI,
+  WebM, Ogg, MP3, FLAC, …) más streams HTTP/HTTPS y URLs.
+- **Pistas**: selección de pista de video, audio y subtítulos (incluidos
+  externos), con opción de desactivar audio/subtítulos.
+- **Captura (snapshot)**: guarda el frame actual como PNG en
+  `~/Pictures/PlayNow`.
+- **Frame a frame**: avance/retroceso cuadro a cuadro (pausa automática).
+- **Zoom por pasos** y **paneo**, más **ciclo de relación de aspecto**
+  (auto, 16:9, 4:3, 1:1, 16:10, 2.35:1).
+- **Velocidad de reproducción** (0.1x pasos, reset a 1x).
+- **YouTube**: resuelve el stream con `yt-dlp` y lo reproduce directamente.
+- **Torrents**: streaming desde enlaces *magnet*, archivos `.torrent` o URLs,
+  usando `librqbit` servido por un servidor HTTP local con soporte `Range`.
+- **Barra de controles** con seek bar arrastrable, que se auto-oculta.
+- **Overlays**: pistas, ayuda (atajos), estadísticas, abrir URL y navegador de
+  archivos.
+- **Toasts** de estado y título de ventana sincronizado con el medio.
+
+## Atajos de teclado
+
+| Tecla            | Acción                          |
+| ---------------- | ------------------------------- |
+| `Espacio`        | Reproducir / pausar             |
+| `←` / `→`        | Retroceder / avanzar 5 s        |
+| `↑` / `↓`        | Volumen ±5%                     |
+| `M`              | Silenciar                       |
+| `F`              | Pantalla completa               |
+| `S`              | Captura (PNG)                   |
+| `T`              | Seleccionar pistas              |
+| `O`              | Abrir archivo                   |
+| `U`              | Abrir URL / YouTube / torrent   |
+| `A`              | Cambiar relación de aspecto     |
+| `+` / `=` / `-`  | Zoom + / −                      |
+| `,` / `.`        | Frame atrás / adelante          |
+| `[` / `]`        | Velocidad − / +                 |
+| `Backspace`      | Velocidad 1x                    |
+| `I`              | Estadísticas                    |
+| `?`              | Ayuda                           |
+| `Q`              | Salir                           |
+| `Esc`            | Cerrar overlay                  |
+
+También se puede pasar una fuente como primer argumento:
+`playnow <archivo|url|magnet>`.
+
+## Requisitos
+
+- **Rust** (edición 2024) y un compositor **Wayland** o **X11**.
+- **libmpv** (mpv ≥ 0.32 con `--render`/libmpv API; probado con mpv 0.42).
+- **yt-dlp** (opcional, solo para YouTube): `pip install --user yt-dlp`.
+- Para torrents no hace falta nada extra (van incrustados vía `librqbit`).
+
+## Compilar y ejecutar
+
+```sh
+cargo build --release
+./target/release/playnow                 # ventana vacía
+./target/release/playnow ruta/archivo.mkv
+./target/release/playnow https://www.youtube.com/watch?v=...
+./target/release/playnow 'magnet:?xt=urn:btih:...'
+```
+
+## Pruebas
+
+```sh
+cargo test --workspace
+```
+
+Incluye pruebas de integración del motor (reproducción, pistas, seek, aspect)
+y un prueba end-to-end de torrents (siembra local + servidor HTTP con Range).
+
+## Arquitectura
+
+```
+crates/
+  mpv-engine/   Wrapper seguro de libmpv (FFI propio): hilo dedicado, comandos
+                por canal, eventos por callback, render software (bgr0) a
+                resolución nativa, estado y pistas.
+  playnow/      UI GPUI:
+    main.rs       entry point, keymap global, canal UI, ventana.
+    app.rs        PlayerView: estado, eventos, overlays, acciones.
+    controls.rs   barra de controles + seek bar.
+    overlays.rs   pistas / ayuda / stats / URL / navegador.
+    youtube.rs    resolución de YouTube vía yt-dlp.
+    torrent.rs    librqbit + servidor HTTP local (Range/206).
+    snapshot.rs   captura PNG del frame actual.
+```
+
+El motor entrega frames **BGRA** exactamente en el layout que espera el atlas
+de GPUI, por lo que se muestran sin conversión; la captura PNG convierte a
+RGBA.
+
+## Licencia
+
+GPL-3.0-only.

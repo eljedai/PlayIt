@@ -3,8 +3,8 @@
 //! mpv can play YouTube URLs through its bundled yt-dlp integration, but that
 //! path is slower and gives us no title to display. Resolving up front with
 //! `yt-dlp -J` lets us pick a single-file (progressive) stream that mpv plays
-//! directly and show the real title in the UI. If resolution fails the caller
-//! falls back to handing the original URL to mpv.
+//! directly and show the real title in the UI. If `yt-dlp` is missing or
+//! resolution fails, the caller surfaces the error as a toast.
 
 use anyhow::{Context as _, Result, anyhow};
 use serde_json::Value;
