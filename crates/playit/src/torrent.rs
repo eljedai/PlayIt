@@ -15,6 +15,9 @@ use mpv_engine::Player;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
 
 use crate::app::UiEvent;
+use crate::download::{
+    CANCELED, CancelToken, send_finished, send_progress,
+};
 
 /// Process-wide torrent backend: one tokio runtime hosting one librqbit
 /// session. Created lazily on the first torrent load and kept alive for the
@@ -218,30 +221,57 @@ async fn resolve_and_serve(
 /// into a new folder under the destination; one that is already in the
 /// session (e.g. currently being streamed for playback from the temp dir) is
 /// awaited and its largest file is copied to the destination.
+#[allow(dead_code)]
 pub(crate) fn download(source: &str, ui_tx: UnboundedSender<UiEvent>) {
+    download_inner(source, ui_tx, None, CancelToken::new());
+}
+
+/// Download tagged with `generation` and cancellable through `cancel` (used
+/// by the UI progress panel). Cancelling a fresh download also pauses and
+/// removes the torrent and its partial files.
+pub(crate) fn download_tagged(
+    source: &str,
+    ui_tx: UnboundedSender<UiEvent>,
+    generation: u64,
+    cancel: CancelToken,
+) {
+    download_inner(source, ui_tx, Some(generation), cancel);
+}
+
+fn download_inner(
+    source: &str,
+    ui_tx: UnboundedSender<UiEvent>,
+    generation: Option<u64>,
+    cancel: CancelToken,
+) {
     let mgr = manager();
     let rt_handle = mgr.rt.handle().clone();
     let source = source.to_string();
     rt_handle.spawn(async move {
-        let result = download_torrent(
+        let result = download_torrent_inner(
             &mgr.session,
             &source,
             &crate::paths::downloads_dir(),
             None,
             ui_tx.clone(),
+            generation,
+            cancel,
         )
         .await;
-        let _ = ui_tx.unbounded_send(UiEvent::DownloadFinished(
+        send_finished(
+            &ui_tx,
+            generation,
             result
                 .map(|p| p.display().to_string())
                 .map_err(|e| format!("{e:#}")),
-        ));
+        );
     });
 }
 
 /// Download the whole torrent and return the path of its largest file.
 /// `initial_peers` is normally empty (trackers/DHT); tests use it to reach a
 /// local seeder.
+#[allow(dead_code)]
 async fn download_torrent(
     session: &Arc<Session>,
     source: &str,
@@ -249,9 +279,66 @@ async fn download_torrent(
     initial_peers: Option<Vec<std::net::SocketAddr>>,
     progress_tx: UnboundedSender<UiEvent>,
 ) -> Result<std::path::PathBuf> {
+    download_torrent_inner(
+        session,
+        source,
+        dest_root,
+        initial_peers,
+        progress_tx,
+        None,
+        CancelToken::new(),
+    )
+    .await
+}
+
+/// Stop a torrent that was added for a fresh download and remove its files
+/// from disk. When metadata is not resolved yet `Session::delete` would panic
+/// inside librqbit, so pause first and finish deleting once (if) metadata
+/// arrives.
+async fn discard_torrent(session: &Arc<Session>, handle: &Arc<ManagedTorrent>) {
+    if handle.metadata.load_full().is_some() {
+        if let Err(e) = session
+            .delete(librqbit::api::TorrentIdOrHash::Id(handle.id()), true)
+            .await
+        {
+            log::warn!("no se pudo eliminar el torrent cancelado: {e:#}");
+            let _ = session.pause(handle).await;
+        }
+    } else {
+        if let Err(e) = session.pause(handle).await {
+            log::debug!("no se pudo pausar el torrent cancelado: {e:#}");
+        }
+        let session = Arc::clone(session);
+        let handle = Arc::clone(handle);
+        tokio::spawn(async move {
+            if handle.wait_until_initialized().await.is_ok() {
+                if let Err(e) = session
+                    .delete(librqbit::api::TorrentIdOrHash::Id(handle.id()), true)
+                    .await
+                {
+                    log::warn!("no se pudo eliminar el torrent cancelado: {e:#}");
+                }
+            }
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_torrent_inner(
+    session: &Arc<Session>,
+    source: &str,
+    dest_root: &std::path::Path,
+    initial_peers: Option<Vec<std::net::SocketAddr>>,
+    progress_tx: UnboundedSender<UiEvent>,
+    generation: Option<u64>,
+    cancel: CancelToken,
+) -> Result<std::path::PathBuf> {
     let progress = |msg: String| {
-        let _ = progress_tx.unbounded_send(UiEvent::DownloadProgress(msg));
+        send_progress(&progress_tx, generation, msg);
     };
+    if cancel.is_cancelled() {
+        anyhow::bail!(CANCELED);
+    }
 
     std::fs::create_dir_all(dest_root)
         .with_context(|| format!("no se pudo crear {}", dest_root.display()))?;
@@ -259,8 +346,10 @@ async fn download_torrent(
     let enhanced = with_fallback_trackers(source);
     let add = AddTorrent::from_cli_argument(&enhanced).context("no se pudo leer el torrent")?;
     let folder = crate::download::unique_dir_path(dest_root, &torrent_folder_name(source));
-    let resp = session
-        .add_torrent(
+    let resp = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => anyhow::bail!(CANCELED),
+        r = session.add_torrent(
             add,
             Some(AddTorrentOptions {
                 paused: false,
@@ -271,17 +360,25 @@ async fn download_torrent(
                 initial_peers,
                 ..Default::default()
             }),
-        )
-        .await
-        .context("error añadiendo el torrent")?;
+        ) => r.context("error añadiendo el torrent")?,
+    };
     let handle = resp
         .into_handle()
         .context("el torrent no pudo añadirse")?;
 
-    handle
-        .wait_until_initialized()
-        .await
-        .context("no se pudo resolver la metadata del torrent")?;
+    let init = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            discard_torrent(session, &handle).await;
+            anyhow::bail!(CANCELED);
+        }
+        r = handle.wait_until_initialized() => r,
+    };
+    init.context("no se pudo resolver la metadata del torrent")?;
+    if cancel.is_cancelled() {
+        discard_torrent(session, &handle).await;
+        anyhow::bail!(CANCELED);
+    }
     let meta = handle
         .metadata
         .load_full()
@@ -291,6 +388,10 @@ async fn download_torrent(
     progress("Torrent: descargando…".to_string());
     let mut last_pct: Option<u64> = None;
     loop {
+        if cancel.is_cancelled() {
+            discard_torrent(session, &handle).await;
+            anyhow::bail!(CANCELED);
+        }
         let stats = handle.stats();
         if let Some(err) = &stats.error {
             anyhow::bail!("error del torrent: {err}");
@@ -311,6 +412,11 @@ async fn download_torrent(
             ));
         }
         tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                discard_torrent(session, &handle).await;
+                anyhow::bail!(CANCELED);
+            }
             _ = handle.wait_until_completed() => {},
             _ = tokio::time::sleep(std::time::Duration::from_millis(400)) => {},
         }
@@ -343,10 +449,60 @@ async fn download_torrent(
         if s.is_empty() { "video".to_string() } else { s }
     };
     let dest = crate::download::unique_path(dest_root, &stem, ext);
-    progress(format!("Torrent: copiando {file_name}…"));
-    tokio::fs::copy(&src_path, &dest)
+    let total = tokio::fs::metadata(&src_path)
         .await
-        .with_context(|| format!("no se pudo copiar a {}", dest.display()))?;
+        .map(|m| m.len())
+        .unwrap_or(0);
+    progress(format!("Torrent: 0% (copiando {file_name})"));
+    let mut src = tokio::fs::File::open(&src_path)
+        .await
+        .with_context(|| format!("no se pudo abrir {}", src_path.display()))?;
+    let mut dst = tokio::fs::File::create(&dest)
+        .await
+        .with_context(|| format!("no se pudo crear {}", dest.display()))?;
+    let mut buf = vec![0u8; 1024 * 1024];
+    let mut copied = 0u64;
+    let mut last_copy_pct: Option<u64> = None;
+    let copy_result: Result<()> = async {
+        loop {
+            let n = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => anyhow::bail!(CANCELED),
+                r = src.read(&mut buf) => r.with_context(|| format!("leyendo {}", src_path.display()))?,
+            };
+            if n == 0 {
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => anyhow::bail!(CANCELED),
+                r = dst.write_all(&buf[..n]) => r.with_context(|| format!("escribiendo {}", dest.display()))?,
+            }
+            copied += n as u64;
+            let pct = if total > 0 {
+                (copied.saturating_mul(100) / total).min(100)
+            } else {
+                100
+            };
+            if last_copy_pct != Some(pct) {
+                last_copy_pct = Some(pct);
+                progress(format!("Torrent: {pct}% (copiando {file_name})"));
+            }
+        }
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => anyhow::bail!(CANCELED),
+            r = dst.flush() => r.with_context(|| format!("escribiendo {}", dest.display()))?,
+        }
+        Ok(())
+    }
+    .await;
+    drop(src);
+    drop(dst);
+    if let Err(e) = copy_result {
+        let _ = tokio::fs::remove_file(&dest).await;
+        return Err(e);
+    }
     Ok(dest)
 }
 
@@ -631,6 +787,101 @@ mod tests {
         );
         assert_eq!(torrent_folder_name("magnet:?dn=../.."), "torrent");
         assert_eq!(torrent_folder_name("magnet:?"), "torrent");
+    }
+
+    /// Cancelling a fresh torrent download stops it, drops it from the
+    /// session and removes its destination folder.
+    #[test]
+    fn cancels_torrent_download_and_cleans_up() {
+        use futures::StreamExt as _;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let base = std::env::temp_dir().join(format!(
+                "playit-cancel-torrent-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&base);
+            let seed_dir = base.join("seed");
+            std::fs::create_dir_all(&seed_dir).unwrap();
+            let data = seed_dir.join("movie.bin");
+            std::fs::write(&data, vec![7u8; 200_000]).unwrap();
+            let spawner = librqbit::spawn_utils::BlockingSpawner::new(2);
+            let created = librqbit::create_torrent(
+                &data,
+                librqbit::CreateTorrentOptions::default(),
+                &spawner,
+            )
+            .await
+            .unwrap();
+            let torrent_path = base.join("movie.torrent");
+            std::fs::write(&torrent_path, created.as_bytes().unwrap()).unwrap();
+
+            let session = Session::new_with_opts(
+                base.join("session"),
+                SessionOptions {
+                    dht: None,
+                    persistence: None,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            let dest = base.join("dest");
+            let (tx, mut rx) = futures::channel::mpsc::unbounded::<UiEvent>();
+            let cancel = CancelToken::new();
+            let task = {
+                let session = session.clone();
+                let path = torrent_path.to_str().unwrap().to_string();
+                let dest = dest.clone();
+                let cancel = cancel.clone();
+                tokio::spawn(async move {
+                    download_torrent_inner(
+                        &session,
+                        &path,
+                        &dest,
+                        None,
+                        tx,
+                        None,
+                        cancel,
+                    )
+                    .await
+                })
+            };
+            // Wait until metadata is resolved and the download loop started.
+            let started = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    match rx.next().await {
+                        Some(UiEvent::DownloadProgress(msg))
+                            if msg.starts_with("Torrent: descargando") =>
+                        {
+                            break;
+                        }
+                        Some(_) => {}
+                        None => break,
+                    }
+                }
+            })
+            .await;
+            assert!(started.is_ok(), "torrent download never started");
+            cancel.cancel();
+            let result = tokio::time::timeout(std::time::Duration::from_secs(10), task)
+                .await
+                .expect("cancel timed out")
+                .expect("task panicked");
+            let err = result.expect_err("cancelled torrent must fail");
+            assert_eq!(format!("{err:#}"), CANCELED);
+            let remaining = session.with_torrents(|torrents| torrents.count());
+            assert_eq!(remaining, 0, "cancelled torrent must leave the session");
+            let leftover = std::fs::read_dir(&dest)
+                .map(|mut entries| entries.next().is_some())
+                .unwrap_or(false);
+            assert!(!leftover, "cancelled torrent must delete its partial files");
+
+            let _ = std::fs::remove_dir_all(&base);
+        });
     }
 
     /// End-to-end torrent download against a local seeder (no network):

@@ -14,6 +14,11 @@ const ICON_AUDIO_TRACKS: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" vi
 const ICON_SUBTITLES: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4.5" width="18" height="13" rx="2.5"/><path d="M7 9.5h10M7 12.5h6"/><path d="M9 17.5l-1.6 2.6 3.4-1.6"/></svg>"##;
 const ICON_PIP: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2.2"/><rect x="12" y="11" width="7" height="5" rx="1" fill="#fff" stroke="none"/></svg>"##;
 const ICON_FULLSCREEN: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9V5.5A1.5 1.5 0 0 1 5.5 4H9M20 9V5.5A1.5 1.5 0 0 0 18.5 4H15M4 15v3.5A1.5 1.5 0 0 0 5.5 20H9M20 15v3.5a1.5 1.5 0 0 1-1.5 1.5H15"/></svg>"##;
+/// Circular counterclockwise arrow for "10 s back" (the "10" is drawn by
+/// the button on top of the ring).
+const ICON_REWIND_10: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>"##;
+/// Circular clockwise arrow for "10 s forward".
+const ICON_FORWARD_10: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>"##;
 
 // Layout constants of the right-hand cluster, from the right edge inwards:
 // [pad][menu button][gap][volume slider][gap][mute button][pad]. They fix the
@@ -136,7 +141,7 @@ impl PlayerView {
     /// buttons (center), volume slider + quick-access icons (audio tracks,
     /// subtitles, PiP, fullscreen) + context menu (right).
     fn render_control_row(&self, fullscreen: bool, cx: &mut Context<Self>) -> Div {
-        let paused = self.state.paused;
+        let playing = self.is_playing();
         let muted = self.state.mute;
         let volume = self.state.volume;
         let speed = self.state.speed;
@@ -190,32 +195,40 @@ impl PlayerView {
                     .flex()
                     .items_center()
                     .gap_4()
-                    .child(self.round_button(
-                        "⏪",
+                    .child(self.round_skip_button(
+                        ICON_REWIND_10,
+                        "10",
                         px(44.0),
                         "btn-back10",
                         cx.listener(|this, _ev, _w, cx| {
-                            this.player.seek_relative(-10.0);
+                            if this.state.file_loaded {
+                                this.player.seek_relative(-10.0);
+                            }
                             this.activity(cx);
                             cx.notify();
                         }),
                     ))
                     .child(self.round_button(
-                        if paused { "▶" } else { "❚❚" },
+                        if playing { "❚❚" } else { "▶" },
                         px(52.0),
                         "btn-playpause",
                         cx.listener(|this, _ev, _w, cx| {
-                            this.player.play_pause();
+                            if this.state.file_loaded {
+                                this.player.play_pause();
+                            }
                             this.activity(cx);
                             cx.notify();
                         }),
                     ))
-                    .child(self.round_button(
-                        "⏩",
+                    .child(self.round_skip_button(
+                        ICON_FORWARD_10,
+                        "10",
                         px(44.0),
                         "btn-fwd10",
                         cx.listener(|this, _ev, _w, cx| {
-                            this.player.seek_relative(10.0);
+                            if this.state.file_loaded {
+                                this.player.seek_relative(10.0);
+                            }
                             this.activity(cx);
                             cx.notify();
                         }),
@@ -433,6 +446,57 @@ impl PlayerView {
             .hover(|style| style.bg(white().opacity(0.24)))
             .on_click(on_click)
             .child(icon)
+            .into_any_element()
+    }
+
+    /// Transport button with a circular-arrow SVG and a centered text label
+    /// ("10") inside the ring: rewind counterclockwise / forward clockwise.
+    fn round_skip_button(
+        &self,
+        icon: &'static [u8],
+        label: &'static str,
+        size: Pixels,
+        id: &'static str,
+        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> AnyElement {
+        div()
+            .id(id)
+            .size(size)
+            .rounded_full()
+            .bg(white().opacity(0.12))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(white())
+            .cursor_pointer()
+            .hover(|style| style.bg(white().opacity(0.24)))
+            .on_click(on_click)
+            .child(
+                div()
+                    .relative()
+                    .size(px(34.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(svg().data(icon).size(px(34.0)).text_color(white()))
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .text_size(px(9.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(white())
+                                    .child(label),
+                            ),
+                    ),
+            )
             .into_any_element()
     }
 }

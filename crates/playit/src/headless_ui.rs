@@ -542,18 +542,27 @@ fn download_events_and_source_gating() {
         "the failed resolve must clear the pill and raise an error toast"
     );
 
-    // Progress pill renders and a successful finish toasts the destination.
+    // Progress panel renders (bar + Cancel button) and a successful finish
+    // toasts the destination.
+    ctx.update_window(handle.into(), |view, _, cx| {
+        let Ok(e) = view.downcast::<PlayerView>() else {
+            return;
+        };
+        e.update(cx, |v, _| v.begin_download("Torrent: iniciando…"));
+    })
+    .expect("update_window failed");
     ui_tx
         .unbounded_send(UiEvent::DownloadProgress("Torrent: 42% (12.3 MB)".into()))
         .unwrap();
     assert!(
         pump(&mut ctx, handle.into(), |v| {
             v.download_status.as_deref() == Some("Torrent: 42% (12.3 MB)")
+                && v.download_progress == Some(0.42)
         }),
-        "progress event must update the status pill"
+        "progress event must update the status and the bar fraction"
     );
     ctx.update_window(handle.into(), |_, _, _| {})
-        .expect("pill must render");
+        .expect("panel must render");
     let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/tmp/ui-headless-download.png");
     ctx.capture_screenshot(handle.into())
@@ -569,12 +578,35 @@ fn download_events_and_source_gating() {
     assert!(
         pump(&mut ctx, handle.into(), |v| {
             v.download_status.is_none()
+                && v.download_progress.is_none()
                 && v.toast.as_ref().is_some_and(|(m, _)| {
                     m.contains("Descarga completada") && m.contains("Vídeo.mkv")
                 })
         }),
-        "success event must clear the pill and toast the path"
+        "success event must clear the panel and toast the path"
     );
+
+    // Cancelling signals the worker token and clears the panel immediately.
+    let cancelled = ctx
+        .update_window(handle.into(), |view, _, cx| {
+            let Ok(e) = view.downcast::<PlayerView>() else {
+                return false;
+            };
+            e.update(cx, |v, cx| {
+                v.begin_download("YouTube: 25% (10 MB / 40 MB)");
+                let token = v.download_cancel.clone().expect("token installed");
+                v.cancel_download(cx);
+                !v.downloading
+                    && v.download_status.is_none()
+                    && v.download_progress.is_none()
+                    && token.is_cancelled()
+                    && v.toast
+                        .as_ref()
+                        .is_some_and(|(m, _)| m.contains("Descarga cancelada"))
+            })
+        })
+        .expect("update_window failed");
+    assert!(cancelled, "cancel must stop the download and clear the panel");
 }
 
 /// Vertical and rotation-metadata videos must be shown upright, full height,

@@ -4,7 +4,7 @@ members = ["crates/mpv-engine", "crates/playit"]
 
 [workspace.package]
 edition = "2024"
-license = "GPL-3.0-only"
+license = "AGPL-3.0-only"
 
 [workspace.dependencies]
 anyhow = "1"
@@ -17,7 +17,7 @@ smol = "2"
 env_logger = "0.11"
 futures = "0.3"
 image = "0.25"
-# YouTube resolution without yt-dlp (InnerTube API client).
+# YouTube resolution via InnerTube API client.
 innertube-rs = "0.14"
 # Parallel ranged download of YouTube streams (already in the tree via
 # innertube-rs; same rustls backend and version).

@@ -2,7 +2,7 @@
 //! drives the controls/overlays and translates engine events into UI state.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
@@ -35,10 +35,15 @@ pub(crate) enum UiEvent {
     /// started another load while the probe was in flight, the UI thread
     /// ignores the event.
     YoutubeProbed(u64, Result<youtube::YoutubeProbe, String>),
-    /// Download progress label shown in the corner status pill.
+    /// Download progress label shown in the progress panel.
     DownloadProgress(String),
+    /// Generation-tagged variant of [`Self::DownloadProgress`] used by the
+    /// UI: events from a cancelled download are ignored.
+    DownloadProgressFor(u64, String),
     /// A download finished: `Ok(path)` on success, `Err(message)` otherwise.
     DownloadFinished(Result<String, String>),
+    /// Generation-tagged variant of [`Self::DownloadFinished`].
+    DownloadFinishedFor(u64, Result<String, String>),
 }
 
 /// What the current playback was opened from; decides whether (and how) it
@@ -173,8 +178,17 @@ pub(crate) struct PlayerView {
     pub(crate) source: Option<LoadedSource>,
     /// True while a background download is running.
     pub(crate) downloading: bool,
-    /// Label of the running download (shown in the corner status pill).
+    /// Label of the running download (shown in the progress panel).
     pub(crate) download_status: Option<String>,
+    /// Fraction (0.0–1.0) parsed from the latest progress label, when known.
+    pub(crate) download_progress: Option<f32>,
+    /// When the running download started (drives the indeterminate bar).
+    pub(crate) download_started: Option<Instant>,
+    /// Cancellation handle of the running download, if any.
+    pub(crate) download_cancel: Option<crate::download::CancelToken>,
+    /// Bumped when a download starts or is cancelled; late events with an
+    /// older generation are ignored.
+    download_gen: u64,
     /// Active picture-in-picture window, if any.
     pub(crate) pip: Option<pip::PiPState>,
     /// True while the PiP window is being created.
@@ -243,6 +257,10 @@ impl PlayerView {
             source: None,
             downloading: false,
             download_status: None,
+            download_progress: None,
+            download_started: None,
+            download_cancel: None,
+            download_gen: 0,
             pip: None,
             pip_pending: false,
             playlist: Vec::new(),
@@ -402,23 +420,60 @@ impl PlayerView {
                 }
             }
             UiEvent::DownloadProgress(msg) => {
-                self.download_status = Some(msg);
+                self.update_download_progress(None, msg);
                 cx.notify();
             }
-            UiEvent::DownloadFinished(result) => {
-                self.downloading = false;
-                self.download_status = None;
-                match result {
-                    Ok(path) => {
-                        log::info!("descarga completada: {path}");
-                        self.set_toast(format!("Descarga completada: {path}"));
-                    }
-                    Err(err) => {
-                        log::warn!("descarga fallida: {err}");
-                        self.set_toast(format!("Descarga fallida: {err}"));
-                    }
+            UiEvent::DownloadProgressFor(generation, msg) => {
+                if self.update_download_progress(Some(generation), msg) {
+                    cx.notify();
                 }
+            }
+            UiEvent::DownloadFinished(result) => {
+                self.finish_download(result);
                 cx.notify();
+            }
+            UiEvent::DownloadFinishedFor(generation, result) => {
+                if generation == self.download_gen {
+                    self.finish_download(result);
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    /// Apply a progress label, deriving the bar fraction from a `NN%` token
+    /// when present. Tagged events must belong to the current download.
+    fn update_download_progress(&mut self, generation: Option<u64>, msg: String) -> bool {
+        if let Some(generation) = generation {
+            if generation != self.download_gen || !self.downloading {
+                return false;
+            }
+        }
+        if let Some(fraction) = parse_download_fraction(&msg) {
+            self.download_progress = Some(fraction);
+        }
+        self.download_status = Some(msg);
+        true
+    }
+
+    fn finish_download(&mut self, result: Result<String, String>) {
+        self.downloading = false;
+        self.download_status = None;
+        self.download_progress = None;
+        self.download_started = None;
+        self.download_cancel = None;
+        match result {
+            Ok(path) => {
+                log::info!("descarga completada: {path}");
+                self.set_toast(format!("Descarga completada: {path}"));
+            }
+            Err(err) if err == crate::download::CANCELED => {
+                log::info!("descarga cancelada por el usuario");
+                self.set_toast("Descarga cancelada".to_string());
+            }
+            Err(err) => {
+                log::warn!("descarga fallida: {err}");
+                self.set_toast(format!("Descarga fallida: {err}"));
             }
         }
     }
@@ -539,6 +594,12 @@ impl PlayerView {
             }
         }
 
+        // Keep the indeterminate download bar moving while a stage has no
+        // measurable percentage (resolving, remuxing, metadata…).
+        if self.downloading && self.download_progress.is_none() {
+            dirty = true;
+        }
+
         if dirty {
             cx.notify();
         }
@@ -590,6 +651,13 @@ impl PlayerView {
     /// Whether the control bar should be visible right now.
     fn controls_visible(&self) -> bool {
         self.show_controls || self.state.paused || self.overlay.is_some() || !self.state.file_loaded
+    }
+
+    /// Whether media is actually loaded and playing. With nothing loaded the
+    /// transport button must show Play (not Pause), even though mpv reports
+    /// `paused = false` while idle.
+    pub(crate) fn is_playing(&self) -> bool {
+        self.state.file_loaded && !self.state.paused
     }
 
     /// Start loading a source chosen by the user: a local file, a playlist
@@ -800,14 +868,27 @@ impl PlayerView {
         }
         match self.source.clone() {
             Some(LoadedSource::Youtube(url)) => {
-                self.downloading = true;
-                self.download_status = Some("YouTube: resolviendo…".to_string());
-                crate::download::download_youtube(&url, self.ui_tx.clone());
+                self.begin_download("YouTube: resolviendo…");
+                let generation = self.download_gen;
+                let cancel = self
+                    .download_cancel
+                    .clone()
+                    .expect("begin_download installs a token");
+                crate::download::download_youtube_tagged(
+                    &url,
+                    self.ui_tx.clone(),
+                    generation,
+                    cancel,
+                );
             }
             Some(LoadedSource::Torrent(source)) => {
-                self.downloading = true;
-                self.download_status = Some("Torrent: iniciando…".to_string());
-                torrent::download(&source, self.ui_tx.clone());
+                self.begin_download("Torrent: iniciando…");
+                let generation = self.download_gen;
+                let cancel = self
+                    .download_cancel
+                    .clone()
+                    .expect("begin_download installs a token");
+                torrent::download_tagged(&source, self.ui_tx.clone(), generation, cancel);
             }
             _ => {
                 self.set_toast(
@@ -815,6 +896,34 @@ impl PlayerView {
                 );
             }
         }
+        self.activity(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn begin_download(&mut self, label: &str) {
+        self.download_gen = self.download_gen.wrapping_add(1);
+        self.downloading = true;
+        self.download_status = Some(label.to_string());
+        self.download_progress = None;
+        self.download_started = Some(Instant::now());
+        self.download_cancel = Some(crate::download::CancelToken::new());
+    }
+
+    /// Cancel the running download: signal the worker, clear the progress
+    /// panel immediately and ignore any late events from that generation.
+    pub(crate) fn cancel_download(&mut self, cx: &mut Context<Self>) {
+        if !self.downloading && self.download_status.is_none() {
+            return;
+        }
+        if let Some(token) = self.download_cancel.take() {
+            token.cancel();
+        }
+        self.download_gen = self.download_gen.wrapping_add(1);
+        self.downloading = false;
+        self.download_status = None;
+        self.download_progress = None;
+        self.download_started = None;
+        self.set_toast("Descarga cancelada".to_string());
         self.activity(cx);
         cx.notify();
     }
@@ -1731,6 +1840,24 @@ fn frame_to_render_image(frame: &Arc<VideoFrame>) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new(smallvec::smallvec![gpui_frame])))
 }
 
+/// Splash/wallpaper shown while nothing is loaded (and until the first video
+/// frame arrives), decoded once from the embedded PNG.
+fn idle_image() -> Option<Arc<RenderImage>> {
+    static IDLE: OnceLock<Option<Arc<RenderImage>>> = OnceLock::new();
+    IDLE.get_or_init(|| {
+        let bytes = include_bytes!("../assets/playit-idle.png");
+        let mut buffer = image::load_from_memory(bytes).ok()?.to_rgba8();
+        // GPUI's image atlas consumes BGRA (like `frame_to_render_image`):
+        // swap the PNG's RGBA channels so colors render correctly.
+        for px in buffer.chunks_exact_mut(4) {
+            px.swap(0, 2);
+        }
+        let frame = image::Frame::new(buffer);
+        Some(Arc::new(RenderImage::new(smallvec::smallvec![frame])))
+    })
+    .clone()
+}
+
 impl Render for PlayerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Keep the engine rendering at the current window resolution.
@@ -1818,7 +1945,7 @@ impl Render for PlayerView {
             root = root.child(self.render_overlay(window, cx));
         }
         if self.download_status.is_some() {
-            root = root.child(self.render_download_status());
+            root = root.child(self.render_download_status(cx));
         }
         if self.toast.is_some() {
             root = root.child(self.render_toast());
@@ -1854,7 +1981,13 @@ impl PlayerView {
                     .object_fit(ObjectFit::Contain)
                     .size_full()
                     .into_any_element(),
-                None => div().size_full().bg(black()).into_any_element(),
+                None => match idle_image() {
+                    Some(image) => img(image)
+                        .object_fit(ObjectFit::Cover)
+                        .size_full()
+                        .into_any_element(),
+                    None => div().size_full().bg(black()).into_any_element(),
+                },
             }
         };
         div()
@@ -1878,17 +2011,23 @@ impl PlayerView {
     fn bind_actions(div: Div, cx: &mut Context<Self>) -> Div {
         div
             .on_action(cx.listener(|this, _: &crate::TogglePlay, _w, cx| {
-                this.player.play_pause();
+                if this.state.file_loaded {
+                    this.player.play_pause();
+                }
                 this.activity(cx);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &crate::SeekBackward, _w, cx| {
-                this.player.seek_relative(-10.0);
+                if this.state.file_loaded {
+                    this.player.seek_relative(-10.0);
+                }
                 this.activity(cx);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &crate::SeekForward, _w, cx| {
-                this.player.seek_relative(10.0);
+                if this.state.file_loaded {
+                    this.player.seek_relative(10.0);
+                }
                 this.activity(cx);
                 cx.notify();
             }))
@@ -2018,5 +2157,45 @@ impl PlayerView {
                 }
             })
             .ok();
+    }
+}
+
+/// Extract a `NN%` / `NN.N%` percentage from a download status label and
+/// return it as a 0.0–1.0 fraction. Labels without a percentage (resolving,
+/// remuxing, copying without size…) return `None`.
+pub(crate) fn parse_download_fraction(label: &str) -> Option<f32> {
+    let bytes = label.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b != b'%' {
+            continue;
+        }
+        let mut start = i;
+        while start > 0 && (bytes[start - 1].is_ascii_digit() || bytes[start - 1] == b'.') {
+            start -= 1;
+        }
+        if start < i {
+            if let Ok(value) = label[start..i].parse::<f32>() {
+                return Some((value / 100.0).clamp(0.0, 1.0));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_download_fraction;
+
+    #[test]
+    fn parses_download_percentages() {
+        assert_eq!(parse_download_fraction("YouTube: 42%"), Some(0.42));
+        assert_eq!(
+            parse_download_fraction("Torrent: 42% (12.3 MB)"),
+            Some(0.42)
+        );
+        assert_eq!(parse_download_fraction("YouTube: 100%"), Some(1.0));
+        assert_eq!(parse_download_fraction("YouTube: remuxeando…"), None);
+        assert_eq!(parse_download_fraction("YouTube: resolviendo…"), None);
+        assert_eq!(parse_download_fraction("Torrent: 12.5%"), Some(0.125));
     }
 }

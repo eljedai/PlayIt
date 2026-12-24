@@ -16,7 +16,7 @@ use std::os::unix::fs::FileExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -97,6 +97,96 @@ pub(crate) fn human_bytes(bytes: u64) -> String {
     format!("{v:.1} {}", UNITS[i])
 }
 
+/// Error message used to signal a download cancelled by the user. Kept short
+/// and stable so the UI can tell cancellation apart from real failures.
+pub(crate) const CANCELED: &str = "descarga cancelada";
+
+/// Cooperative cancellation flag shared between the UI and a background
+/// download (threads, tokio tasks and subprocess watchers).
+#[derive(Clone)]
+pub(crate) struct CancelToken {
+    inner: Arc<CancelInner>,
+}
+
+struct CancelInner {
+    cancelled: AtomicBool,
+    tx: tokio::sync::watch::Sender<bool>,
+}
+
+impl CancelToken {
+    pub(crate) fn new() -> Self {
+        let (tx, _rx) = tokio::sync::watch::channel(false);
+        Self {
+            inner: Arc::new(CancelInner {
+                cancelled: AtomicBool::new(false),
+                tx,
+            }),
+        }
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.inner.cancelled.store(true, Ordering::SeqCst);
+        self.inner.tx.send_replace(true);
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.inner.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// Async wait that finishes as soon as [`Self::cancel`] is called (or
+    /// immediately when already cancelled).
+    pub(crate) async fn cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        let mut rx = self.inner.tx.subscribe();
+        if *rx.borrow() {
+            return;
+        }
+        while rx.changed().await.is_ok() {
+            if *rx.borrow() {
+                return;
+            }
+        }
+        std::future::pending::<()>().await;
+    }
+}
+
+fn ensure_not_cancelled(cancel: &CancelToken) -> Result<()> {
+    if cancel.is_cancelled() {
+        bail!(CANCELED);
+    }
+    Ok(())
+}
+
+/// Send a progress label either tagged with a download generation (UI path,
+/// so late events from a cancelled download cannot clobber a newer one) or
+/// plain for the legacy untagged helpers.
+pub(crate) fn send_progress(
+    tx: &UnboundedSender<UiEvent>,
+    generation: Option<u64>,
+    msg: String,
+) {
+    let ev = match generation {
+        Some(generation) => UiEvent::DownloadProgressFor(generation, msg),
+        None => UiEvent::DownloadProgress(msg),
+    };
+    let _ = tx.unbounded_send(ev);
+}
+
+/// Send the final download outcome (tagged or plain, like [`send_progress`]).
+pub(crate) fn send_finished(
+    tx: &UnboundedSender<UiEvent>,
+    generation: Option<u64>,
+    result: Result<String, String>,
+) {
+    let ev = match generation {
+        Some(generation) => UiEvent::DownloadFinishedFor(generation, result),
+        None => UiEvent::DownloadFinished(result),
+    };
+    let _ = tx.unbounded_send(ev);
+}
+
 // -- YouTube ----------------------------------------------------------------
 
 /// Chunk size and worker count for the parallel ranged download. YouTube
@@ -111,26 +201,56 @@ type ProgressEmit = Arc<dyn Fn(String) + Send + Sync>;
 /// Start downloading a YouTube URL at maximum quality on a helper thread.
 /// Progress arrives as [`UiEvent::DownloadProgress`] and the outcome as
 /// [`UiEvent::DownloadFinished`].
+#[allow(dead_code)]
 pub(crate) fn download_youtube(source: &str, ui_tx: UnboundedSender<UiEvent>) {
+    download_youtube_inner(source, ui_tx, None, CancelToken::new());
+}
+
+/// Start a YouTube download tagged with `generation` and cancellable through
+/// `cancel` (used by the UI progress panel).
+pub(crate) fn download_youtube_tagged(
+    source: &str,
+    ui_tx: UnboundedSender<UiEvent>,
+    generation: u64,
+    cancel: CancelToken,
+) {
+    download_youtube_inner(source, ui_tx, Some(generation), cancel);
+}
+
+fn download_youtube_inner(
+    source: &str,
+    ui_tx: UnboundedSender<UiEvent>,
+    generation: Option<u64>,
+    cancel: CancelToken,
+) {
     let source = source.to_string();
     let tx = ui_tx.clone();
     let spawned = std::thread::Builder::new()
         .name("yt-download".into())
         .spawn(move || {
             let progress_tx = tx.clone();
-            let result = run_youtube_download(&source, &crate::paths::downloads_dir(), move |msg| {
-                let _ = progress_tx.unbounded_send(UiEvent::DownloadProgress(msg));
-            });
-            let _ = tx.unbounded_send(UiEvent::DownloadFinished(
+            let result = run_youtube_download_with_cancel(
+                &source,
+                &crate::paths::downloads_dir(),
+                move |msg| {
+                    send_progress(&progress_tx, generation, msg);
+                },
+                cancel,
+            );
+            send_finished(
+                &tx,
+                generation,
                 result
                     .map(|p| p.display().to_string())
                     .map_err(|e| format!("{e:#}")),
-            ));
+            );
         });
     if let Err(e) = spawned {
-        let _ = ui_tx.unbounded_send(UiEvent::DownloadFinished(Err(format!(
-            "no se pudo iniciar la descarga: {e}"
-        ))));
+        send_finished(
+            &ui_tx,
+            generation,
+            Err(format!("no se pudo iniciar la descarga: {e}")),
+        );
     }
 }
 
@@ -149,19 +269,32 @@ where
 /// Resolve the best streams for `source`, download them into `dest_dir` and
 /// return the new file's path. Video and audio streams are fetched in
 /// parallel by byte ranges and remuxed losslessly (ffmpeg `-c copy`) to MKV.
+#[allow(dead_code)]
 pub(crate) fn run_youtube_download(
     source: &str,
     dest_dir: &Path,
     progress: impl FnMut(String) + Send + 'static,
 ) -> Result<PathBuf> {
+    run_youtube_download_with_cancel(source, dest_dir, progress, CancelToken::new())
+}
+
+/// Cancellable variant of [`run_youtube_download`]. Cancellation stops the
+/// range workers / ffmpeg child and removes partial temporary files.
+pub(crate) fn run_youtube_download_with_cancel(
+    source: &str,
+    dest_dir: &Path,
+    progress: impl FnMut(String) + Send + 'static,
+    cancel: CancelToken,
+) -> Result<PathBuf> {
     fs::create_dir_all(dest_dir)
         .with_context(|| format!("no se pudo crear {}", dest_dir.display()))?;
     let progress = Arc::new(std::sync::Mutex::new(progress));
     let emit = emit_of(&progress);
+    ensure_not_cancelled(&cancel)?;
 
     emit("YouTube: resolviendo…".to_string());
-    let stream =
-        crate::youtube::resolve(source).context("no se pudo resolver el vídeo de YouTube")?;
+    let stream = crate::youtube::resolve(source).context("no se pudo resolver el vídeo de YouTube")?;
+    ensure_not_cancelled(&cancel)?;
     if crate::youtube::is_youtube_url(&stream.playback_url) {
         bail!("no se pudo resolver un flujo directo de YouTube");
     }
@@ -198,10 +331,11 @@ pub(crate) fn run_youtube_download(
                 &audio_tmp,
                 &part_path,
                 &emit,
+                &cancel,
             )
         }
         // Unknown sizes (e.g. yt-dlp fallback): let ffmpeg read the URLs.
-        _ => run_ffmpeg_url_download(&stream, &part_path, &emit),
+        _ => run_ffmpeg_url_download(&stream, &part_path, &emit, &cancel),
     };
     if let Err(e) = result {
         cleanup(&[&part_path, &video_tmp, &audio_tmp]);
@@ -245,7 +379,9 @@ fn download_and_mux_parallel(
     audio_tmp: &Path,
     out_mkv: &Path,
     emit: &ProgressEmit,
+    cancel: &CancelToken,
 ) -> Result<()> {
+    ensure_not_cancelled(cancel)?;
     emit("YouTube: descargando…".to_string());
     let result = {
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -260,13 +396,15 @@ fn download_and_mux_parallel(
                 .context("cliente HTTP para la descarga")?;
             download_both(
                 &client, video_url, video_tmp, video_len, audio_url, audio_tmp, audio_len, emit,
+                cancel,
             )
             .await
         })
     };
     result?;
+    ensure_not_cancelled(cancel)?;
     emit("YouTube: remuxeando…".to_string());
-    remux_local(video_tmp, audio_tmp, out_mkv)
+    remux_local(video_tmp, audio_tmp, out_mkv, cancel)
 }
 
 /// Download the two streams concurrently, sharing one byte counter; a
@@ -281,16 +419,21 @@ async fn download_both(
     audio_tmp: &Path,
     audio_len: u64,
     emit: &ProgressEmit,
+    cancel: &CancelToken,
 ) -> Result<()> {
     let total = video_len.saturating_add(audio_len);
     let done = Arc::new(AtomicU64::new(0));
     let reporter = {
         let done = Arc::clone(&done);
         let emit = Arc::clone(emit);
+        let cancel = cancel.clone();
         tokio::spawn(async move {
             let mut last: Option<u32> = None;
             loop {
-                tokio::time::sleep(Duration::from_millis(400)).await;
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(400)) => {}
+                }
                 let d = done.load(Ordering::Relaxed).min(total);
                 let pct = if total > 0 {
                     (d.saturating_mul(100) / total) as u32
@@ -299,16 +442,37 @@ async fn download_both(
                 };
                 if last != Some(pct) {
                     last = Some(pct);
-                    emit(format!("YouTube: {pct}%"));
+                    emit(format!(
+                        "YouTube: {pct}% ({} / {})",
+                        human_bytes(d),
+                        human_bytes(total)
+                    ));
                 }
             }
         })
     };
     let result = tokio::try_join!(
-        download_file(client, video_url, video_tmp, video_len, Arc::clone(&done)),
-        download_file(client, audio_url, audio_tmp, audio_len, Arc::clone(&done)),
+        download_file(
+            client,
+            video_url,
+            video_tmp,
+            video_len,
+            Arc::clone(&done),
+            cancel,
+        ),
+        download_file(
+            client,
+            audio_url,
+            audio_tmp,
+            audio_len,
+            Arc::clone(&done),
+            cancel,
+        ),
     );
     reporter.abort();
+    if cancel.is_cancelled() {
+        bail!(CANCELED);
+    }
     result.map(|_| ())
 }
 
@@ -320,7 +484,9 @@ async fn download_file(
     path: &Path,
     len: u64,
     done: Arc<AtomicU64>,
+    cancel: &CancelToken,
 ) -> Result<()> {
+    ensure_not_cancelled(cancel)?;
     let file = std::fs::OpenOptions::new()
         .create(true)
         .write(true)
@@ -340,14 +506,18 @@ async fn download_file(
         let chunks = Arc::clone(&chunks);
         let next = Arc::clone(&next);
         let done = Arc::clone(&done);
+        let cancel = cancel.clone();
         let file = file.try_clone().context("clonando archivo temporal")?;
         set.spawn(async move {
             loop {
+                if cancel.is_cancelled() {
+                    bail!(CANCELED);
+                }
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 let Some(&(start, end)) = chunks.get(i) else {
                     break;
                 };
-                fetch_range(&client, &url, &file, start, end, &done).await?;
+                fetch_range(&client, &url, &file, start, end, &done, &cancel).await?;
             }
             Ok::<(), anyhow::Error>(())
         });
@@ -373,6 +543,9 @@ async fn download_file(
             }
         }
     }
+    if cancel.is_cancelled() {
+        bail!(CANCELED);
+    }
     match error {
         Some(e) => Err(e),
         None => Ok(()),
@@ -380,6 +553,7 @@ async fn download_file(
 }
 
 /// Fetch one byte range with retries (transient HTTP/network errors).
+#[allow(clippy::too_many_arguments)]
 async fn fetch_range(
     client: &reqwest::Client,
     url: &str,
@@ -387,14 +561,21 @@ async fn fetch_range(
     start: u64,
     end: u64,
     done: &AtomicU64,
+    cancel: &CancelToken,
 ) -> Result<()> {
+    ensure_not_cancelled(cancel)?;
     let mut attempt = 0u32;
     loop {
         attempt += 1;
-        match fetch_range_once(client, url, file, start, end, done).await {
+        match fetch_range_once(client, url, file, start, end, done, cancel).await {
             Ok(()) => return Ok(()),
+            Err(e) if cancel.is_cancelled() => return Err(e),
             Err(_) if attempt < 4 => {
-                tokio::time::sleep(Duration::from_millis(250 * u64::from(attempt))).await;
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => bail!(CANCELED),
+                    _ = tokio::time::sleep(Duration::from_millis(250 * u64::from(attempt))) => {}
+                }
             }
             Err(e) => {
                 return Err(e).with_context(|| format!("descargando bytes {start}-{end}"));
@@ -403,6 +584,7 @@ async fn fetch_range(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fetch_range_once(
     client: &reqwest::Client,
     url: &str,
@@ -410,24 +592,39 @@ async fn fetch_range_once(
     start: u64,
     end: u64,
     done: &AtomicU64,
+    cancel: &CancelToken,
 ) -> Result<()> {
     use futures::StreamExt as _;
     let mut written = 0u64;
+    let cancel_fut = cancel.cancelled();
+    tokio::pin!(cancel_fut);
     let result: Result<()> = async {
-        let resp = client
+        let request = client
             .get(url)
             .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
-            .send()
-            .await
-            .context("petición HTTP")?;
+            .send();
+        let resp = tokio::select! {
+            biased;
+            _ = &mut cancel_fut => bail!(CANCELED),
+            r = request => r.context("petición HTTP")?,
+        };
         let status = resp.status();
         if status != reqwest::StatusCode::PARTIAL_CONTENT {
             bail!("respuesta HTTP {status} para el rango {start}-{end}");
         }
         let mut stream = resp.bytes_stream();
         let mut offset = start;
-        while let Some(chunk) = stream.next().await {
+        loop {
+            let next = tokio::select! {
+                biased;
+                _ = &mut cancel_fut => bail!(CANCELED),
+                chunk = stream.next() => chunk,
+            };
+            let Some(chunk) = next else { break };
             let chunk = chunk.context("leyendo la respuesta")?;
+            if cancel.is_cancelled() {
+                bail!(CANCELED);
+            }
             let remaining = end + 1 - offset;
             if remaining == 0 {
                 break;
@@ -456,11 +653,20 @@ async fn fetch_range_once(
         // Undo this attempt's contribution so retries don't overcount.
         done.fetch_sub(written, Ordering::Relaxed);
     }
+    if cancel.is_cancelled() {
+        bail!(CANCELED);
+    }
     result
 }
 
 /// Losslessly remux the downloaded video+audio temp files into `out`.
-fn remux_local(video: &Path, audio: &Path, out: &Path) -> Result<()> {
+fn remux_local(
+    video: &Path,
+    audio: &Path,
+    out: &Path,
+    cancel: &CancelToken,
+) -> Result<()> {
+    ensure_not_cancelled(cancel)?;
     let mut cmd = Command::new("ffmpeg");
     cmd.arg("-hide_banner")
         .arg("-loglevel")
@@ -483,15 +689,45 @@ fn remux_local(video: &Path, audio: &Path, out: &Path) -> Result<()> {
             Ok(())
         });
     }
-    let output = match cmd.output() {
-        Ok(o) => o,
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             bail!("ffmpeg no está instalado (hace falta para descargar de YouTube)");
         }
         Err(e) => return Err(e).context("no se pudo lanzar ffmpeg"),
     };
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr_pipe = child.stderr.take();
+    let stderr_reader = std::thread::Builder::new()
+        .name("ffmpeg-remux-err".into())
+        .spawn(move || {
+            let mut text = String::new();
+            if let Some(mut err) = stderr_pipe {
+                let _ = err.read_to_string(&mut text);
+            }
+            text
+        })
+        .ok();
+    let status = loop {
+        if cancel.is_cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(handle) = stderr_reader {
+                let _ = handle.join();
+            }
+            bail!(CANCELED);
+        }
+        match child.try_wait().context("esperando a ffmpeg")? {
+            Some(status) => break status,
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    let stderr = stderr_reader
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    if cancel.is_cancelled() {
+        bail!(CANCELED);
+    }
+    if !status.success() {
         let detail: String = stderr
             .lines()
             .rev()
@@ -511,7 +747,9 @@ fn run_ffmpeg_url_download(
     stream: &crate::youtube::YoutubeStream,
     part_path: &Path,
     emit: &ProgressEmit,
+    cancel: &CancelToken,
 ) -> Result<()> {
+    ensure_not_cancelled(cancel)?;
     emit("YouTube: descargando…".to_string());
     let mut cmd = Command::new("ffmpeg");
     cmd.arg("-hide_banner")
@@ -567,6 +805,29 @@ fn run_ffmpeg_url_download(
         })
         .ok();
 
+    // Kill ffmpeg promptly when the download is cancelled. The child is not
+    // reaped until we wait below, so its pid cannot be reused while watching.
+    let child_pid = child.id() as i32;
+    let watcher_done = Arc::new(AtomicBool::new(false));
+    let watcher = {
+        let cancel = cancel.clone();
+        let done = Arc::clone(&watcher_done);
+        std::thread::Builder::new()
+            .name("ffmpeg-cancel".into())
+            .spawn(move || {
+                while !done.load(Ordering::Relaxed) {
+                    if cancel.is_cancelled() {
+                        unsafe {
+                            libc::kill(child_pid, libc::SIGKILL);
+                        }
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            })
+            .ok()
+    };
+
     let duration_us = stream
         .duration
         .map(|d| (d * 1_000_000.0).round() as u64);
@@ -574,6 +835,9 @@ fn run_ffmpeg_url_download(
     let mut last_sent = Instant::now() - Duration::from_secs(5);
     if let Some(stdout) = child.stdout.take() {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if cancel.is_cancelled() {
+                break;
+            }
             // ffmpeg reports microseconds in both fields (historical naming).
             let value = line
                 .strip_prefix("out_time_us=")
@@ -593,11 +857,18 @@ fn run_ffmpeg_url_download(
             }
         }
     }
+    watcher_done.store(true, Ordering::Relaxed);
+    if let Some(handle) = watcher {
+        let _ = handle.join();
+    }
 
     let status = child.wait().context("esperando a ffmpeg")?;
     let stderr = stderr_reader
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
+    if cancel.is_cancelled() {
+        bail!(CANCELED);
+    }
     if !status.success() {
         let detail: String = stderr
             .lines()
@@ -667,6 +938,23 @@ mod tests {
         assert_eq!(plan_chunks(20, 10), vec![(0, 9), (10, 19)]);
         // The default chunk size covers a whole file with one range.
         assert_eq!(plan_chunks(3, CHUNK_SIZE), vec![(0, 2)]);
+    }
+
+    #[test]
+    fn canceled_youtube_download_stops_before_network() {
+        let dir = std::env::temp_dir().join(format!("playit-dl-cancel-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let err = run_youtube_download_with_cancel(
+            "https://www.youtube.com/watch?v=x",
+            &dir,
+            |_| {},
+            cancel,
+        )
+        .expect_err("cancelled download must fail");
+        assert_eq!(format!("{err:#}"), CANCELED);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Live-network end-to-end download at maximum quality. By default a

@@ -61,24 +61,105 @@ impl PlayerView {
             .into_any_element()
     }
 
-    /// Persistent pill in the bottom-right corner while a download runs.
-    pub(crate) fn render_download_status(&self) -> AnyElement {
+    /// Persistent progress panel in the bottom-right corner while a download
+    /// runs: label, determinate/indeterminate progress bar and a Cancel button.
+    pub(crate) fn render_download_status(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(text) = &self.download_status else {
             return div().into_any_element();
         };
+        let (left, width, determinate) = match self.download_progress {
+            Some(fraction) => (0.0f32, fraction.clamp(0.0, 1.0), true),
+            None => {
+                // Sliding 32 % segment over 1.4 s while the stage has no
+                // measurable percentage (resolving, remuxing, metadata…).
+                let elapsed = self
+                    .download_started
+                    .map(|started| started.elapsed().as_secs_f32())
+                    .unwrap_or(0.0);
+                let cycle = (elapsed % 1.4) / 1.4;
+                let segment = 0.32f32;
+                (cycle * (1.0 - segment), segment, false)
+            }
+        };
+        let fill_color = if determinate {
+            rgb(0x3b82f6)
+        } else {
+            rgb(0x60a5fa)
+        };
         div()
+            .id("download-panel")
             .absolute()
             .bottom(px(92.0))
             .right_3()
-            .px_3()
-            .py_2()
-            .rounded(px(6.0))
-            .bg(black().opacity(0.72))
+            .w(px(360.0))
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .rounded(px(8.0))
+            .bg(rgb(0x1c1c1c).opacity(0.94))
             .border_1()
             .border_color(white().opacity(0.14))
-            .text_sm()
+            .shadow_lg()
             .text_color(white())
-            .child(format!("⬇ {text}"))
+            .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|_, _, _, cx| cx.stop_propagation()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_sm()
+                            .whitespace_normal()
+                            .child(format!("⬇ {text}")),
+                    )
+                    .child(
+                        div()
+                            .id("download-cancel")
+                            .flex_none()
+                            .px_3()
+                            .py_1()
+                            .rounded(px(5.0))
+                            .bg(rgb(0xdc2626).opacity(0.85))
+                            .border_1()
+                            .border_color(rgb(0xf87171).opacity(0.5))
+                            .text_sm()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(white())
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(0xef4444)))
+                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                cx.stop_propagation();
+                                this.cancel_download(cx);
+                            }))
+                            .child("Cancelar"),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .h(px(7.0))
+                    .rounded(px(3.5))
+                    .bg(white().opacity(0.18))
+                    .relative()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left(relative(left))
+                            .w(relative(width))
+                            .bg(fill_color)
+                            .rounded(px(3.5)),
+                    ),
+            )
             .into_any_element()
     }
 
