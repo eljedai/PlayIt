@@ -14,7 +14,11 @@ anyhow.workspace = true
 env_logger.workspace = true
 futures.workspace = true
 gpui.workspace = true
-gpui_platform.workspace = true
+# Linux needs an explicit display backend: gpui_platform compiles
+# gpui_platform_linux with `default-features = false`, so without these
+# features the platform connects to no display server at all and windows
+# are never mapped.
+gpui_platform = { workspace = true, features = ["wayland", "x11"] }
 image.workspace = true
 libc.workspace = true
 log.workspace = true
