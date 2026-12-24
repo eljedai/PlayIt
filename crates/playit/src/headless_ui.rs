@@ -1841,7 +1841,7 @@ fn playlist_m3u_and_submenu() {
     }
 }
 
-/// About dialog renders app name, version and credits.
+/// About dialog renders app name, version, credits and repository.
 #[test]
 fn about_dialog_shows_app_info() {
     use crate::app::Overlay;

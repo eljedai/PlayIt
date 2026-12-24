@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/eljedai/PlayIt/releases/latest">
+  <a href="https://github.com/eljedai/PlayIt/releases/latest/download/PlayIt-x86_64.AppImage">
     <img src="https://img.shields.io/badge/Descargar-AppImage-22D3EE?style=for-the-badge" alt="Descargar AppImage">
   </a>
   <a href="#compilar">
@@ -52,11 +52,11 @@ PlayIt es un reproductor multimedia para **Linux** escrito en **Rust** con inter
 
 ### AppImage (recomendado)
 
-Descarga el AppImage desde [Releases](https://github.com/eljedai/PlayIt/releases/latest), hazlo ejecutable y ejecútalo:
+Descarga el [último AppImage](https://github.com/eljedai/PlayIt/releases/latest/download/PlayIt-x86_64.AppImage), hazlo ejecutable y ejecútalo:
 
 ```bash
-chmod +x PlayIt-1.0.0-x86_64.AppImage
-./PlayIt-1.0.0-x86_64.AppImage
+chmod +x PlayIt-x86_64.AppImage
+./PlayIt-x86_64.AppImage
 ```
 
 El AppImage es **autocontenido**: incluye `libmpv` y `ffmpeg`, así que no hace falta instalar nada más.

@@ -29,7 +29,7 @@ impl PlayerView {
             Some(Overlay::Submenu(kind)) => self.render_quick_submenu(kind, cx),
             Some(Overlay::QualityPicker) => self.render_quality_picker(cx),
             Some(Overlay::Resume) => self.render_resume(cx),
-            Some(Overlay::About) => self.render_about(),
+            Some(Overlay::About) => self.render_about(cx),
             Some(Overlay::Shortcuts) => self.render_shortcuts_dialog(cx),
             None => div().into_any_element(),
         }
@@ -594,7 +594,7 @@ impl PlayerView {
     }
 
     /// Information about the application.
-    fn render_about(&self) -> AnyElement {
+    fn render_about(&self, cx: &mut Context<Self>) -> AnyElement {
         let version = env!("CARGO_PKG_VERSION");
         let body = div()
             .flex()
@@ -602,7 +602,24 @@ impl PlayerView {
             .gap_2()
             .child(format!("PlayIt {version}"))
             .child("Desarrollado por: El Jedai")
-            .child("Betatester: Brau Tecno");
+            .child("Betatester: Brau Tecno")
+            .child(
+                div()
+                    .id("about-repo")
+                    .px_2()
+                    .py_1()
+                    .rounded(px(4.0))
+                    .text_color(rgb(0x9ecbff))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(white().opacity(0.08)))
+                    .on_click(cx.listener(|_, _ev, _w, cx| {
+                        cx.stop_propagation();
+                        let _ = std::process::Command::new("xdg-open")
+                            .arg("https://github.com/eljedai/PlayIt")
+                            .spawn();
+                    }))
+                    .child("Repositorio: https://github.com/eljedai/PlayIt"),
+            );
         overlay_shell("Información de PlayIt", body)
     }
 

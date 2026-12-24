@@ -6,7 +6,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/crates/playit/Cargo.toml" | head -n1)"
 ARCH_NAME="x86_64"
 OUT_DIR="$ROOT/dist"
-OUT_FILE="$OUT_DIR/PlayIt-${VERSION}-${ARCH_NAME}.AppImage"
+OUT_FILE="$OUT_DIR/PlayIt-${ARCH_NAME}.AppImage"
 TOOLS_DIR="${PLAYIT_APPIMAGE_TOOLS:-${TMPDIR:-/tmp}/playit-appimage-tools}"
 FFMPEG_BIN="${FFMPEG_BIN:-$(command -v ffmpeg || true)}"
 
