@@ -147,6 +147,25 @@ fn renders_player_ui_offscreen() {
         .join("../../target/tmp/ui-headless-aspect.png");
     aspect_img.save(&aspect_out).expect("failed to save screenshot");
 
+    // Help overlay capture (verifies the shortcut table still fits).
+    ctx.update_window(handle.into(), |view, _, cx| {
+        if let Ok(e) = view.downcast::<PlayerView>() {
+            e.update(cx, |v, cx| {
+                v.overlay = Some(crate::app::Overlay::Help);
+                cx.notify();
+            });
+        }
+    })
+    .expect("failed to open help");
+    ctx.update_window(handle.into(), |_, _, _| {})
+        .expect("failed to draw");
+    let help_img = ctx
+        .capture_screenshot(handle.into())
+        .expect("failed to capture screenshot");
+    let help_out = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/tmp/ui-headless-help.png");
+    help_img.save(&help_out).expect("failed to save screenshot");
+
     // The letterbox math itself: a 4:3 image contained in a 16:9 box must be
     // pillar-boxed (720x540 centered). This pins the fit logic independently
     // of the (headless) rasterizer.
@@ -364,6 +383,145 @@ fn aspect_choice_applies_to_engine_and_resets_on_new_load() {
             "loading new media must reset the aspect choice to auto"
         );
     }
+}
+
+/// Download UI wiring: only YouTube/torrent sources are downloadable,
+/// progress events drive the corner status pill, and finishing clears it and
+/// raises the success/error toast. The YouTube case uses a malformed URL so
+/// it fails fast without network.
+#[test]
+fn download_events_and_source_gating() {
+    use crate::app::LoadedSource;
+
+    fn pump(
+        ctx: &mut HeadlessAppContext,
+        handle: gpui::AnyWindowHandle,
+        mut pred: impl FnMut(&PlayerView) -> bool,
+    ) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            ctx.run_until_parked();
+            let ok = ctx
+                .update_window(handle, |view, _, cx| {
+                    view.downcast::<PlayerView>()
+                        .map(|e| pred(e.read(cx)))
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false);
+            if ok {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    let (ui_tx, ui_rx) = futures::channel::mpsc::unbounded::<UiEvent>();
+    let engine_tx = ui_tx.clone();
+    let player = Player::new(
+        PlayerOptions {
+            audio: false,
+            ..Default::default()
+        },
+        move |ev| {
+            let _ = engine_tx.unbounded_send(UiEvent::Engine(ev));
+        },
+    );
+    let mut ctx = HeadlessAppContext::with_platform(
+        Arc::new(CosmicTextSystem::new("Noto Sans")),
+        Arc::new(()),
+        || Ok(Some(Box::new(WgpuHeadlessRenderer::new()?))),
+    );
+    let player_ui = player.clone();
+    let view_tx = ui_tx.clone();
+    let handle = ctx
+        .open_window(size(px(640.0), px(360.0)), move |window, cx| {
+            cx.new(|cx| PlayerView::new(player_ui.clone(), view_tx.clone(), ui_rx, None, window, cx))
+        })
+        .expect("failed to open headless window");
+
+    // Nothing loaded / local source → refused with an explanatory toast.
+    for source in [None, Some(LoadedSource::Other)] {
+        let refused = ctx
+            .update_window(handle.into(), |view, _, cx| {
+                let Ok(e) = view.downcast::<PlayerView>() else {
+                    return false;
+                };
+                e.update(cx, |v, cx| {
+                    v.source = source.clone();
+                    v.activate_menu_item(5, cx); // "Descargar vídeo"
+                    let toast = v.toast.as_ref().map(|(m, _)| m.clone()).unwrap_or_default();
+                    !v.downloading && v.download_status.is_none() && toast.contains("solo está disponible")
+                })
+            })
+            .expect("update_window failed");
+        assert!(refused, "non-downloadable sources must be rejected");
+    }
+
+    // Real YouTube source (invalid URL → resolve fails fast, offline).
+    let started = ctx
+        .update_window(handle.into(), |view, _, cx| {
+            let Ok(e) = view.downcast::<PlayerView>() else {
+                return false;
+            };
+            e.update(cx, |v, cx| {
+                v.source = Some(LoadedSource::Youtube(
+                    "https://www.youtube.com/watch?v=x".to_string(),
+                ));
+                v.activate_menu_item(5, cx);
+                v.downloading
+                    && v.download_status
+                        .as_deref()
+                        .is_some_and(|s| s.starts_with("YouTube"))
+            })
+        })
+        .expect("update_window failed");
+    assert!(started, "starting a YouTube download must show the pill");
+
+    assert!(
+        pump(&mut ctx, handle.into(), |v| {
+            !v.downloading
+                && v.download_status.is_none()
+                && v.toast
+                    .as_ref()
+                    .is_some_and(|(m, _)| m.starts_with("Descarga fallida"))
+        }),
+        "the failed resolve must clear the pill and raise an error toast"
+    );
+
+    // Progress pill renders and a successful finish toasts the destination.
+    ui_tx
+        .unbounded_send(UiEvent::DownloadProgress("Torrent: 42% (12.3 MB)".into()))
+        .unwrap();
+    assert!(
+        pump(&mut ctx, handle.into(), |v| {
+            v.download_status.as_deref() == Some("Torrent: 42% (12.3 MB)")
+        }),
+        "progress event must update the status pill"
+    );
+    ctx.update_window(handle.into(), |_, _, _| {})
+        .expect("pill must render");
+    let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/tmp/ui-headless-download.png");
+    ctx.capture_screenshot(handle.into())
+        .expect("failed to capture screenshot")
+        .save(&out)
+        .expect("failed to save screenshot");
+
+    ui_tx
+        .unbounded_send(UiEvent::DownloadFinished(Ok(
+            "/home/ana/Vídeos/PlayNow/Vídeo.mkv".into(),
+        )))
+        .unwrap();
+    assert!(
+        pump(&mut ctx, handle.into(), |v| {
+            v.download_status.is_none()
+                && v.toast.as_ref().is_some_and(|(m, _)| {
+                    m.contains("Descarga completada") && m.contains("Vídeo.mkv")
+                })
+        }),
+        "success event must clear the pill and toast the path"
+    );
 }
 
 /// Vertical and rotation-metadata videos must be shown upright, full height,

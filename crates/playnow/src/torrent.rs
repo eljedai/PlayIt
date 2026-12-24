@@ -138,6 +138,177 @@ async fn resolve_and_serve(
     Ok(format!("http://127.0.0.1:{port}/"))
 }
 
+/// Download the torrent behind `source` (magnet link or `.torrent` path)
+/// into the user's videos folder in the background, reporting progress via
+/// [`UiEvent`]s. A torrent that is not in the session yet is fetched straight
+/// into a new folder under the destination; one that is already in the
+/// session (e.g. currently being streamed for playback from the temp dir) is
+/// awaited and its largest file is copied to the destination.
+pub(crate) fn download(source: &str, ui_tx: UnboundedSender<UiEvent>) {
+    let mgr = manager();
+    let rt_handle = mgr.rt.handle().clone();
+    let source = source.to_string();
+    rt_handle.spawn(async move {
+        let result = download_torrent(
+            &mgr.session,
+            &source,
+            &crate::download::downloads_dir(),
+            None,
+            ui_tx.clone(),
+        )
+        .await;
+        let _ = ui_tx.unbounded_send(UiEvent::DownloadFinished(
+            result
+                .map(|p| p.display().to_string())
+                .map_err(|e| format!("{e:#}")),
+        ));
+    });
+}
+
+/// Download the whole torrent and return the path of its largest file.
+/// `initial_peers` is normally empty (trackers/DHT); tests use it to reach a
+/// local seeder.
+async fn download_torrent(
+    session: &Arc<Session>,
+    source: &str,
+    dest_root: &std::path::Path,
+    initial_peers: Option<Vec<std::net::SocketAddr>>,
+    progress_tx: UnboundedSender<UiEvent>,
+) -> Result<std::path::PathBuf> {
+    let progress = |msg: String| {
+        let _ = progress_tx.unbounded_send(UiEvent::DownloadProgress(msg));
+    };
+
+    std::fs::create_dir_all(dest_root)
+        .with_context(|| format!("no se pudo crear {}", dest_root.display()))?;
+
+    let add = AddTorrent::from_cli_argument(source).context("no se pudo leer el torrent")?;
+    let folder = crate::download::unique_dir_path(dest_root, &torrent_folder_name(source));
+    let resp = session
+        .add_torrent(
+            add,
+            Some(AddTorrentOptions {
+                paused: false,
+                output_folder: Some(folder.to_string_lossy().into_owned()),
+                // Works on a fresh folder for new torrents; harmless for an
+                // already managed torrent (its options were fixed on add).
+                overwrite: true,
+                initial_peers,
+                ..Default::default()
+            }),
+        )
+        .await
+        .context("error añadiendo el torrent")?;
+    let handle = resp
+        .into_handle()
+        .context("el torrent no pudo añadirse")?;
+
+    handle
+        .wait_until_initialized()
+        .await
+        .context("no se pudo resolver la metadata del torrent")?;
+    let meta = handle
+        .metadata
+        .load_full()
+        .context("la metadata del torrent no está disponible")?;
+    let (_, _, name) = pick_file(&meta)?;
+
+    progress("Torrent: descargando…".to_string());
+    let mut last_pct: Option<u64> = None;
+    loop {
+        let stats = handle.stats();
+        if let Some(err) = &stats.error {
+            anyhow::bail!("error del torrent: {err}");
+        }
+        if stats.finished {
+            break;
+        }
+        let pct = if stats.total_bytes > 0 {
+            (stats.progress_bytes.saturating_mul(100) / stats.total_bytes).min(100)
+        } else {
+            0
+        };
+        if last_pct != Some(pct) {
+            last_pct = Some(pct);
+            progress(format!(
+                "Torrent: {pct}% ({})",
+                crate::download::human_bytes(stats.progress_bytes)
+            ));
+        }
+        tokio::select! {
+            _ = handle.wait_until_completed() => {},
+            _ = tokio::time::sleep(std::time::Duration::from_millis(400)) => {},
+        }
+    }
+
+    let output_folder = handle.output_folder().to_path_buf();
+    let src_path = output_folder.join(&name);
+    if output_folder.starts_with(dest_root) {
+        // The session wrote the files straight into the destination (fresh
+        // download, or a previous download of this same torrent).
+        anyhow::ensure!(
+            src_path.exists(),
+            "el archivo descargado no aparece: {}",
+            src_path.display()
+        );
+        return Ok(src_path);
+    }
+
+    // The torrent was already in the session streaming into the temp folder:
+    // copy its largest file to the destination under a collision-free name.
+    let file_name = std::path::Path::new(&name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("video");
+    let file_path = std::path::Path::new(file_name);
+    let raw_stem = file_path.file_stem().and_then(|s| s.to_str()).unwrap_or("video");
+    let ext = file_path.extension().and_then(|e| e.to_str()).unwrap_or("bin");
+    let stem = {
+        let s = crate::download::sanitize_filename(raw_stem);
+        if s.is_empty() { "video".to_string() } else { s }
+    };
+    let dest = crate::download::unique_path(dest_root, &stem, ext);
+    progress(format!("Torrent: copiando {file_name}…"));
+    tokio::fs::copy(&src_path, &dest)
+        .await
+        .with_context(|| format!("no se pudo copiar a {}", dest.display()))?;
+    Ok(dest)
+}
+
+/// Folder name for a fresh torrent download: the magnet display name (`dn`)
+/// or the `.torrent` file stem, sanitized; otherwise a short info-hash tag.
+fn torrent_folder_name(source: &str) -> String {
+    let sanitize = |s: &str| -> String {
+        let s = crate::download::sanitize_filename(s);
+        if s.is_empty() { "torrent".to_string() } else { s }
+    };
+    if let Some(rest) = source.strip_prefix("magnet:") {
+        let query = rest.trim_start_matches('?');
+        let mut hash_tag: Option<String> = None;
+        for part in query.split('&') {
+            if let Some(v) = part.strip_prefix("dn=") {
+                let decoded = crate::native_dialog::percent_decode(v)
+                    .unwrap_or_else(|| v.to_string());
+                let name = sanitize(&decoded);
+                if name != "torrent" {
+                    return name;
+                }
+            } else if let Some(v) = part.strip_prefix("xt=urn:btih:") {
+                let tag: String = v.chars().take(12).collect();
+                if !tag.is_empty() {
+                    hash_tag = Some(format!("torrent-{tag}"));
+                }
+            }
+        }
+        return hash_tag.unwrap_or_else(|| "torrent".to_string());
+    }
+    let stem = std::path::Path::new(source)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    sanitize(stem)
+}
+
 /// Choose the file to stream: the largest one (almost always the video).
 fn pick_file(meta: &TorrentMetadata) -> Result<(usize, u64, String)> {
     let mut best: Option<(usize, u64, String)> = None;
@@ -350,6 +521,166 @@ mod tests {
             assert_eq!(body, content[10..20].to_vec());
 
             let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn folder_names_from_sources() {
+        assert_eq!(
+            torrent_folder_name(
+                "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Big%20Buck%20Bunny&tr=udp://x"
+            ),
+            "Big Buck Bunny"
+        );
+        assert_eq!(
+            torrent_folder_name("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"),
+            "torrent-0123456789ab"
+        );
+        assert_eq!(
+            torrent_folder_name("/home/x/Mi Película.torrent"),
+            "Mi Película"
+        );
+        assert_eq!(torrent_folder_name("magnet:?dn=../.."), "torrent");
+        assert_eq!(torrent_folder_name("magnet:?"), "torrent");
+    }
+
+    /// End-to-end torrent download against a local seeder (no network):
+    /// both the fresh path (written straight to the destination) and the
+    /// already-streaming path (awaited in the session's temp folder and
+    /// copied out) must produce the original bytes.
+    #[test]
+    fn downloads_torrent_fresh_and_when_streaming() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let base = std::env::temp_dir().join(format!(
+                "playnow-dl-torrent-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&base);
+            let seed_dir = base.join("seed");
+            std::fs::create_dir_all(&seed_dir).unwrap();
+
+            let content: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+            let data = seed_dir.join("movie.bin");
+            std::fs::write(&data, &content).unwrap();
+            let spawner = librqbit::spawn_utils::BlockingSpawner::new(2);
+            let created = librqbit::create_torrent(
+                &data,
+                librqbit::CreateTorrentOptions::default(),
+                &spawner,
+            )
+            .await
+            .unwrap();
+            let torrent_bytes = created.as_bytes().unwrap();
+            let torrent_path = base.join("movie.torrent");
+            std::fs::write(&torrent_path, &torrent_bytes).unwrap();
+
+            // Seeder: data already sits in its output folder.
+            let seeder = Session::new_with_opts(
+                seed_dir.clone(),
+                SessionOptions {
+                    dht: None,
+                    persistence: None,
+                    listen: Some(librqbit::ListenerOptions {
+                        listen_addr: (std::net::Ipv4Addr::LOCALHOST, 0).into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            let seed_handle = seeder
+                .add_torrent(
+                    AddTorrent::from_bytes(torrent_bytes.clone()),
+                    Some(AddTorrentOptions {
+                        paused: false,
+                        output_folder: Some(seed_dir.to_string_lossy().into_owned()),
+                        overwrite: true,
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .unwrap()
+                .into_handle()
+                .unwrap();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                seed_handle.wait_until_completed(),
+            )
+            .await
+            .expect("seeder never completed")
+            .expect("seeder completion failed");
+            let addr = seeder.listen_addr().expect("seeder listener not started");
+
+            let (tx, _rx) = futures::channel::mpsc::unbounded::<UiEvent>();
+            let path_str = torrent_path.to_str().unwrap();
+
+            // 1. Fresh download: written straight into dest/<name>/.
+            let dest = base.join("dest");
+            let client = Session::new_with_opts(
+                base.join("client"),
+                SessionOptions {
+                    dht: None,
+                    persistence: None,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            let path = tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                download_torrent(&client, path_str, &dest, Some(vec![addr]), tx.clone()),
+            )
+            .await
+            .expect("fresh download timed out")
+            .expect("fresh download failed");
+            assert!(path.starts_with(&dest), "{}", path.display());
+            assert_eq!(path.file_name().unwrap(), "movie.bin");
+            assert_eq!(std::fs::read(&path).unwrap(), content);
+
+            // 2. Already managed by the session from its temp folder (as when
+            // streaming for playback): awaited and copied to the destination.
+            let temp_dir = base.join("temp-session");
+            let streamer = Session::new_with_opts(
+                temp_dir.clone(),
+                SessionOptions {
+                    dht: None,
+                    persistence: None,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            streamer
+                .add_torrent(
+                    AddTorrent::from_bytes(torrent_bytes.clone()),
+                    Some(AddTorrentOptions {
+                        paused: false,
+                        output_folder: Some(temp_dir.to_string_lossy().into_owned()),
+                        overwrite: true,
+                        initial_peers: Some(vec![addr]),
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .unwrap();
+            let dest2 = base.join("dest2");
+            let path2 = tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                download_torrent(&streamer, path_str, &dest2, None, tx.clone()),
+            )
+            .await
+            .expect("streaming-case download timed out")
+            .expect("streaming-case download failed");
+            assert!(path2.starts_with(&dest2), "{}", path2.display());
+            assert_eq!(path2.file_name().unwrap(), "movie.bin");
+            assert_eq!(std::fs::read(&path2).unwrap(), content);
+
+            let _ = std::fs::remove_dir_all(&base);
         });
     }
 

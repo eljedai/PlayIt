@@ -37,14 +37,37 @@ impl PlayerView {
             .justify_center()
             .child(
                 div()
+                    .max_w(relative(0.92))
                     .px_4()
                     .py_2()
                     .rounded(px(6.0))
                     .bg(black().opacity(0.8))
                     .text_color(white())
                     .text_sm()
+                    .whitespace_normal()
                     .child(msg.clone()),
             )
+            .into_any_element()
+    }
+
+    /// Persistent pill in the top-right corner while a download runs.
+    pub(crate) fn render_download_status(&self) -> AnyElement {
+        let Some(text) = &self.download_status else {
+            return div().into_any_element();
+        };
+        div()
+            .absolute()
+            .bottom(px(92.0))
+            .right_3()
+            .px_3()
+            .py_2()
+            .rounded(px(6.0))
+            .bg(black().opacity(0.72))
+            .border_1()
+            .border_color(white().opacity(0.14))
+            .text_sm()
+            .text_color(white())
+            .child(format!("⬇ {text}"))
             .into_any_element()
     }
 
@@ -367,7 +390,7 @@ impl PlayerView {
     // -- Help ---------------------------------------------------------------
 
     fn render_help(&self, _cx: &mut Context<Self>) -> AnyElement {
-        const KEYS: [(&str, &str); 23] = [
+        const KEYS: [(&str, &str); 24] = [
             ("Espacio", "Reproducir / pausar"),
             ("← / →", "Retroceder / avanzar 10 s"),
             ("↑ / ↓", "Volumen ±2%"),
@@ -382,6 +405,7 @@ impl PlayerView {
             ("O", "Abrir archivo (explorador nativo)"),
             ("U", "Abrir URL / YouTube / torrent"),
             ("A", "Elegir relación de aspecto"),
+            ("D", "Descargar vídeo (YouTube / torrent)"),
             ("+ / =", "Zoom +"),
             ("-", "Zoom −"),
             (", / .", "Frame atrás / adelante"),
@@ -393,24 +417,37 @@ impl PlayerView {
             ("Esc", "Cerrar overlay"),
         ];
 
-        let rows: Vec<AnyElement> = KEYS
-            .iter()
-            .map(|(key, desc)| {
-                div()
-                    .flex()
-                    .gap_3()
-                    .child(
-                        div()
-                            .w(px(110.0))
-                            .text_color(rgb(0x9ecbff))
-                            .child(key.to_string()),
-                    )
-                    .child(div().flex_1().child(desc.to_string()))
-                    .into_any_element()
-            })
-            .collect();
+        // Two columns so the full table fits the panel height.
+        let column = |slice: &[(&str, &str)]| -> AnyElement {
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .children(slice.iter().map(|(key, desc)| {
+                    div()
+                        .flex()
+                        .gap_3()
+                        .child(
+                            div()
+                                .w(px(100.0))
+                                .flex_none()
+                                .text_color(rgb(0x9ecbff))
+                                .child(key.to_string()),
+                        )
+                        .child(div().flex_1().child(desc.to_string()))
+                        .into_any_element()
+                }))
+                .into_any_element()
+        };
+        let half = KEYS.len().div_ceil(2);
+        let columns = div()
+            .flex()
+            .gap_6()
+            .child(column(&KEYS[..half]))
+            .child(column(&KEYS[half..]));
 
-        overlay_shell("Ayuda — atajos de teclado", div().flex().flex_col().gap_1().children(rows))
+        overlay_shell_w("Ayuda — atajos de teclado", 900.0, columns)
     }
 
     // -- Stats --------------------------------------------------------------
@@ -479,6 +516,12 @@ fn track_label(t: &Track) -> String {
 
 /// A shared modal shell: dimmed backdrop + centered panel.
 fn overlay_shell(title: &str, body: impl IntoElement) -> AnyElement {
+    overlay_shell_w(title, 560.0, body)
+}
+
+/// Like [`overlay_shell`] with an explicit panel width (e.g. the two-column
+/// shortcut help).
+fn overlay_shell_w(title: &str, width: f32, body: impl IntoElement) -> AnyElement {
     div()
         .absolute()
         .top_0()
@@ -491,7 +534,7 @@ fn overlay_shell(title: &str, body: impl IntoElement) -> AnyElement {
         .bg(black().opacity(0.5))
         .child(
             div()
-                .w(px(560.0))
+                .w(px(width))
                 .max_h(px(520.0))
                 .flex()
                 .flex_col()

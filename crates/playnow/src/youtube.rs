@@ -18,18 +18,21 @@
 //! `yt-dlp` remains as a silent fallback when innertube-rs fails.
 
 use anyhow::{Context as _, Result, anyhow};
-use innertube_rs::{FormatFilter, FormatType, Innertube, QualityPreference, SessionOptions};
+use innertube_rs::endpoints::player::resolve_stream_url_full;
+use innertube_rs::{Innertube, SessionOptions, StreamingFormat};
 use serde_json::Value;
 use std::process::Command;
 
 #[derive(Debug, Clone)]
 pub(crate) struct YoutubeStream {
-    /// Direct video-only URL to hand to mpv.
+    /// Direct video-only URL to hand to mpv (or ffmpeg when downloading).
     pub(crate) playback_url: String,
     /// Synchronized audio-only URL, attached with `audio-add` after load.
     pub(crate) audio_url: Option<String>,
     /// Human-readable title, when known.
     pub(crate) title: Option<String>,
+    /// Duration in seconds, when known (drives download progress).
+    pub(crate) duration: Option<f64>,
 }
 
 /// True for youtube.com / youtu.be links (watch, shorts, embed, …).
@@ -75,6 +78,43 @@ fn clean_id(s: &str) -> Option<String> {
     (10..=12).contains(&id.len()).then_some(id)
 }
 
+/// Rank video-only formats for "highest quality": resolution first, then
+/// frame rate, then bitrate. (innertube-rs's own `Highest` only sorts by
+/// bitrate, which can prefer a lower resolution with a fatter stream.)
+fn video_rank(f: &StreamingFormat) -> (u64, u32, u64) {
+    let pixels = u64::from(f.width.unwrap_or(0)) * u64::from(f.height.unwrap_or(0));
+    (pixels, f.fps.unwrap_or(0), f.bitrate)
+}
+
+/// Rank audio-only formats: keep the default audio track when YouTube offers
+/// several (languages/dubs), then prefer the highest bitrate and sample rate.
+fn audio_rank(f: &StreamingFormat) -> (bool, u64, u64) {
+    let default_track = f
+        .audio_track
+        .as_ref()
+        .map(|t| t.audio_is_default)
+        .unwrap_or(true);
+    let sample_rate = f
+        .audio_sample_rate
+        .as_deref()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    (default_track, f.bitrate, sample_rate)
+}
+
+/// Pick the best video-only format and, if any, the best audio-only format.
+fn pick_streams(formats: &[StreamingFormat]) -> Option<(&StreamingFormat, Option<&StreamingFormat>)> {
+    let video = formats
+        .iter()
+        .filter(|f| f.is_video_only())
+        .max_by_key(|f| video_rank(f))?;
+    let audio = formats
+        .iter()
+        .filter(|f| f.is_audio_only())
+        .max_by_key(|f| audio_rank(f));
+    Some((video, audio))
+}
+
 /// Resolve with innertube-rs using the MWEB client (see module docs).
 async fn resolve_innertube(url: &str) -> Result<YoutubeStream> {
     let id = video_id(url).ok_or_else(|| anyhow!("URL de YouTube no reconocida: {url}"))?;
@@ -85,38 +125,54 @@ async fn resolve_innertube(url: &str) -> Result<YoutubeStream> {
     .await
     .context("innertube-rs no pudo inicializarse")?;
 
-    // Best-effort metadata; never fatal.
-    let mut title = None;
-    if let Ok(info) = yt.get_video_info(&id).await {
-        if let Some(d) = &info.video_details {
-            if !d.title.is_empty() {
-                title = Some(d.title.clone());
-            }
-        }
-    }
-
-    let video_filter = FormatFilter {
-        format_type: FormatType::VideoOnly,
-        quality: QualityPreference::Highest,
-        container: None,
-    };
-    let playback_url = yt
-        .get_stream_url(&id, &video_filter)
+    // One player request gives us the metadata and every available format.
+    let info = yt
+        .get_video_info(&id)
         .await
-        .context("sin flujo de video para este video")?;
+        .context("no se pudo obtener la información del vídeo")?;
 
-    let audio_filter = FormatFilter {
-        format_type: FormatType::AudioOnly,
-        quality: QualityPreference::Highest,
-        container: None,
-    };
+    let title = info
+        .video_details
+        .as_ref()
+        .map(|d| d.title.clone())
+        .filter(|t| !t.is_empty());
+
+    let formats: &[StreamingFormat] = info
+        .streaming_data
+        .as_ref()
+        .map(|s| s.adaptive_formats.as_slice())
+        .unwrap_or(&[]);
+    let (video, audio) = pick_streams(formats).context("sin flujo de video para este vídeo")?;
+    let video = video.clone();
+    let audio = audio.cloned();
+
+    let duration = info
+        .video_details
+        .as_ref()
+        .and_then(|d| d.length_seconds.parse::<f64>().ok())
+        .filter(|d| *d > 0.0)
+        .or_else(|| {
+            audio
+                .as_ref()
+                .or(Some(&video))
+                .and_then(|f| f.approx_duration_ms.as_deref())
+                .and_then(|ms| ms.parse::<f64>().ok())
+                .map(|ms| ms / 1000.0)
+        });
+
+    let po_token = yt.session.po_token.as_deref();
+    let playback_url = resolve_stream_url_full(&video, &yt.player.decipherer, po_token, None)
+        .context("no se pudo resolver la URL del flujo de video")?;
     // Audio is optional: a failure here still leaves a playable video.
-    let audio_url = yt.get_stream_url(&id, &audio_filter).await.ok();
+    let audio_url = audio.and_then(|f| {
+        resolve_stream_url_full(&f, &yt.player.decipherer, po_token, None).ok()
+    });
 
     Ok(YoutubeStream {
         playback_url,
         audio_url,
         title,
+        duration,
     })
 }
 
@@ -193,6 +249,7 @@ fn resolve_ytdlp(url: &str) -> Result<YoutubeStream> {
         playback_url,
         audio_url: None,
         title,
+        duration: None,
     })
 }
 
@@ -225,6 +282,68 @@ mod tests {
         assert!(!is_youtube_url("/home/user/video.mp4"));
     }
 
+    fn video(w: u32, h: u32, fps: u32, bitrate: u64) -> StreamingFormat {
+        StreamingFormat {
+            mime_type: "video/webm".into(),
+            width: Some(w),
+            height: Some(h),
+            fps: Some(fps),
+            bitrate,
+            ..Default::default()
+        }
+    }
+
+    fn audio(codec: &str, bitrate: u64) -> StreamingFormat {
+        StreamingFormat {
+            mime_type: format!("audio/webm; codecs=\"{codec}\""),
+            bitrate,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn picks_highest_resolution_over_bitrate() {
+        // A fat 1080p stream must not beat a 4K one; fps breaks ties.
+        let formats = vec![
+            video(1920, 1080, 60, 40_000_000),
+            video(3840, 2160, 30, 10_000_000),
+            video(3840, 2160, 60, 12_000_000),
+            video(3840, 2160, 60, 25_000_000),
+            audio("opus", 130_000),
+        ];
+        let (v, a) = pick_streams(&formats).expect("streams");
+        assert_eq!((v.width, v.height, v.fps), (Some(3840), Some(2160), Some(60)));
+        assert_eq!(v.bitrate, 25_000_000);
+        assert_eq!(a.map(|f| f.bitrate), Some(130_000));
+    }
+
+    #[test]
+    fn audio_picks_default_track_then_highest_bitrate() {
+        use innertube_rs::models::format::AudioTrack;
+        let mut dubbed = audio("opus", 300_000);
+        dubbed.audio_track = Some(AudioTrack {
+            audio_is_default: false,
+            display_name: "Doblado".into(),
+            id: "1".into(),
+        });
+        let mut original = audio("opus", 128_000);
+        original.audio_track = Some(AudioTrack {
+            audio_is_default: true,
+            display_name: "Original".into(),
+            id: "0".into(),
+        });
+        let formats = vec![video(1280, 720, 30, 1_000_000), dubbed, original];
+        let (_, a) = pick_streams(&formats).expect("streams");
+        let a = a.expect("audio");
+        assert_eq!(a.bitrate, 128_000, "default track must win over louder dub");
+        assert!(a.audio_track.as_ref().unwrap().audio_is_default);
+    }
+
+    #[test]
+    fn no_video_format_is_an_error() {
+        assert!(pick_streams(&[audio("opus", 128_000)]).is_none());
+    }
+
     /// Live-network check of the full resolution path (innertube-rs, MWEB
     /// client). Not part of the default suite: run with
     /// `cargo test -p playnow -- --ignored`.
@@ -239,6 +358,7 @@ mod tests {
             stream.audio_url
         );
         assert!(stream.title.is_some(), "title missing");
-        eprintln!("title: {:?}", stream.title);
+        assert!(stream.duration.is_some(), "duration missing");
+        eprintln!("title: {:?} duration: {:?}", stream.title, stream.duration);
     }
 }

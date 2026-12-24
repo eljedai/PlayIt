@@ -190,8 +190,9 @@ fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
     Some(PathBuf::from(percent_decode(&path)?))
 }
 
-/// Minimal percent-decoder (`%XX` → byte); used for portal `file://` URIs.
-fn percent_decode(s: &str) -> Option<String> {
+/// Minimal percent-decoder (`%XX` → byte); used for portal `file://` URIs
+/// and magnet display names.
+pub(crate) fn percent_decode(s: &str) -> Option<String> {
     let bytes = s.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;

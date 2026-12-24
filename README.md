@@ -3,7 +3,7 @@
 Reproductor multimedia para **Linux** escrito en **Rust** con UI en **GPUI** y
 motor de reproducción vía **libmpv**. Reproduce prácticamente cualquier
 archivo o stream, con selección de pistas, captura, avance frame a frame,
-zoom, relación de aspecto, YouTube y torrents.
+zoom, relación de aspecto, YouTube, torrents y descarga de vídeo.
 
 ## Características
 
@@ -28,13 +28,23 @@ zoom, relación de aspecto, YouTube y torrents.
   reproduce sincronizados. `yt-dlp` queda como respaldo opcional.
 - **Torrents**: streaming desde enlaces *magnet*, archivos `.torrent` o URLs,
   usando `librqbit` servido por un servidor HTTP local con soporte `Range`.
+- **Descargar vídeo** (`D` o menú contextual): guarda en
+  `$XDG_VIDEOS_DIR/PlayNow` (p. ej. `~/Vídeos/PlayNow`).
+  - **YouTube** a máxima calidad: mejor resolución/fps disponible y mejor
+    pista de audio (prefiriendo la pista por defecto), sin recodificar
+    (`ffmpeg -c copy` a MKV).
+  - **Torrents**: descarga el torrent en una carpeta propia bajo el destino
+    y deja el archivo mayor; si ya se está reproduciendo (streaming desde
+    la carpeta temporal), espera a que se complete y copia el vídeo.
+  - Progreso en una pastilla abajo a la derecha (encima de la barra de
+    controles) y aviso al terminar con la ruta del archivo.
 - **Barra de controles translúcida** con seek bar arrastrable, que se
   auto-oculta: botones circulares centrados (−10 s, play/pausa, +10 s),
   tiempo a la izquierda y, a la derecha, silenciar, **slider de volumen**
   arrastrable y botón de menú.
 - **Menú contextual** (clic derecho, botón `⋮` o `Shift+F10`) con el resto
-  de las opciones: abrir archivo, URL/torrent, pegar, pistas, aspecto, zoom,
-  estadísticas, ayuda y salir.
+  de las opciones: abrir archivo, URL/torrent, pegar, pistas, aspecto,
+  descargar vídeo, zoom, estadísticas, ayuda y salir.
 - **Ctrl+V** pega del portapapeles y abre la URL/magnet/ruta; también se
   puede **arrastrar y soltar** un archivo sobre la ventana para abrirlo, y la
   **rueda del ratón** ajusta el volumen.
@@ -63,6 +73,7 @@ zoom, relación de aspecto, YouTube y torrents.
 | `O`              | Abrir archivo (explorador nativo) |
 | `U`              | Abrir URL / YouTube / torrent   |
 | `A`              | Elegir relación de aspecto (submenú) |
+| `D`              | Descargar vídeo (YouTube / torrent) |
 | `+` / `=` / `-`  | Zoom + / −                      |
 | `,` / `.`        | Frame atrás / adelante          |
 | `[` / `]`        | Velocidad − / +                 |
@@ -83,6 +94,8 @@ También se puede pasar una fuente como primer argumento:
   `innertube-rs`); `yt-dlp` se usa solo como respaldo si la instalación
   existe: `pip install --user yt-dlp`.
 - Para torrents no hace falta nada extra (van incrustados vía `librqbit`).
+- **ffmpeg** en el `PATH` solo para **descargar de YouTube** (remux sin
+  recodificar a MKV); reproducir y descargar torrents no lo necesita.
 
 ## Compilar y ejecutar
 
@@ -101,8 +114,10 @@ cargo test --workspace
 ```
 
 Incluye pruebas de integración del motor (reproducción, pistas, seek, aspect),
-una prueba end-to-end de torrents (siembra local + servidor HTTP con Range) y
-una prueba de UI **headless** (`renders_player_ui_offscreen`): crea el
+pruebas end-to-end de torrents (siembra local, servidor HTTP con Range y
+descarga completa seeder → cliente) y de descarga de YouTube (ignoradas por
+red: `cargo test -p playnow -- --ignored`), y pruebas de UI **headless**
+(`renders_player_ui_offscreen`): crea el
 `PlayerView` en un contexto de GPUI sin ventana visible, lo reproduce con el
 motor real, rasteriza off-screen con el renderer wgpu y guarda un PNG en
 `target/tmp/ui-headless.png` (requiere un adaptador GPU; con
@@ -120,7 +135,11 @@ motor real, rasteriza off-screen con el renderer wgpu y guarda un PNG en
 - YouTube se resuelve con la API InnerTube (cliente MWEB); si YouTube cambia
   algo, el respaldo es `yt-dlp` (no instalado por defecto).
 - El streaming de torrents sirve el **archivo mayor** del torrent (casi siempre
-  el vídeo); la selección de pista se hace una vez reproducido.
+  el vídeo); la selección de pista se hace una vez reproducido. La descarga
+  de un torrent nuevo baja el torrent completo a su propia carpeta dentro de
+  `PlayNow/`.
+- Las descargas de YouTube usan **MKV** (contenedor universal sin recodificar:
+  VP9/AV1/H.264 + Opus/AAC) y necesitan `ffmpeg`; si falta, el aviso lo indica.
 - En patrones sintéticos muy saturados (p. ej. `testsrc2`) el conversor de color
   de mpv puede desplazar ligeramente los colores; en contenido real no se
   aprecia.

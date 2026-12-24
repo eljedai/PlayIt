@@ -5,6 +5,7 @@
 
 mod app;
 mod controls;
+mod download;
 #[cfg(test)]
 mod headless_ui;
 mod native_dialog;
@@ -32,6 +33,8 @@ gpui::actions!([
     OpenUrl,
     /// Open the aspect-ratio submenu.
     ShowAspect,
+    /// Download the current YouTube video or torrent.
+    DownloadVideo,
     ZoomIn,
     ZoomOut,
     FrameBack,
@@ -109,6 +112,7 @@ fn main() {
             KeyBinding::new("o", OpenFile, None),
             KeyBinding::new("u", OpenUrl, None),
             KeyBinding::new("a", ShowAspect, None),
+            KeyBinding::new("d", DownloadVideo, None),
             KeyBinding::new("+", ZoomIn, None),
             KeyBinding::new("=", ZoomIn, None),
             KeyBinding::new("-", ZoomOut, None),

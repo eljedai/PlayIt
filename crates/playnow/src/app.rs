@@ -26,6 +26,20 @@ pub(crate) enum UiEvent {
     /// started another load while the resolve was in flight, the UI thread
     /// ignores the event.
     YoutubeResolved(u64, youtube::YoutubeStream),
+    /// Download progress label shown in the corner status pill.
+    DownloadProgress(String),
+    /// A download finished: `Ok(path)` on success, `Err(message)` otherwise.
+    DownloadFinished(Result<String, String>),
+}
+
+/// What the current playback was opened from; decides whether (and how) it
+/// can be downloaded.
+#[derive(Clone)]
+pub(crate) enum LoadedSource {
+    Youtube(String),
+    Torrent(String),
+    /// Local files and plain HTTP streams are not downloadable.
+    Other,
 }
 
 /// Which modal (if any) is presented over the video.
@@ -43,12 +57,13 @@ pub(crate) enum Overlay {
 
 /// Entries of the context menu: (icon, label). Order matters — the keyboard
 /// handler and [`PlayerView::activate_menu_item`] switch on these indices.
-pub(crate) const MENU_ITEMS: [(&str, &str); 10] = [
+pub(crate) const MENU_ITEMS: [(&str, &str); 11] = [
     ("📁", "Abrir archivo…"),
     ("🔗", "Abrir URL / torrent…"),
     ("📋", "Pegar y abrir"),
     ("🎧", "Pistas y subtítulos"),
     ("📐", "Relación de aspecto"),
+    ("⬇", "Descargar vídeo"),
     ("🔍", "Acercar (zoom +)"),
     ("🔎", "Alejar (zoom −)"),
     ("📊", "Estadísticas"),
@@ -116,6 +131,12 @@ pub(crate) struct PlayerView {
     /// Display-name override for the current media (YouTube title), shown
     /// by [`PlayerView::current_name`] instead of the URL basename.
     media_label: Option<String>,
+    /// Where the currently loaded media came from (enables Download).
+    pub(crate) source: Option<LoadedSource>,
+    /// True while a background download is running.
+    pub(crate) downloading: bool,
+    /// Label of the running download (shown in the corner status pill).
+    pub(crate) download_status: Option<String>,
 }
 
 impl PlayerView {
@@ -151,6 +172,9 @@ impl PlayerView {
             pending_audio: None,
             load_gen: 0,
             media_label: None,
+            source: None,
+            downloading: false,
+            download_status: None,
         };
 
         // Drive the UI from the engine/helper channel. The future is polled on
@@ -239,6 +263,25 @@ impl PlayerView {
                 self.media_label = stream.title;
                 self.pending_audio = stream.audio_url;
                 self.player.load(&stream.playback_url);
+                cx.notify();
+            }
+            UiEvent::DownloadProgress(msg) => {
+                self.download_status = Some(msg);
+                cx.notify();
+            }
+            UiEvent::DownloadFinished(result) => {
+                self.downloading = false;
+                self.download_status = None;
+                match result {
+                    Ok(path) => {
+                        log::info!("descarga completada: {path}");
+                        self.set_toast(format!("Descarga completada: {path}"));
+                    }
+                    Err(err) => {
+                        log::warn!("descarga fallida: {err}");
+                        self.set_toast(format!("Descarga fallida: {err}"));
+                    }
+                }
                 cx.notify();
             }
         }
@@ -380,20 +423,52 @@ impl PlayerView {
 
         // Torrent: magnet link or a path to a .torrent file.
         if source.starts_with("magnet:") || source.ends_with(".torrent") {
+            self.source = Some(LoadedSource::Torrent(source.to_string()));
             self.load_torrent(source);
             return;
         }
 
         // YouTube: resolve video+audio stream URLs (innertube-rs) first.
         if youtube::is_youtube_url(source) {
+            self.source = Some(LoadedSource::Youtube(source.to_string()));
             self.load_youtube(source);
             return;
         }
 
         // Everything else (local paths, plain http(s) streams, …) goes straight
         // to mpv, which handles a wide range of protocols and containers.
+        self.source = Some(LoadedSource::Other);
         self.set_toast(format!("Cargando: {source}"));
         self.player.load(source);
+    }
+
+    /// Download the currently loaded YouTube video or torrent to the user's
+    /// videos folder (`$XDG_VIDEOS_DIR/PlayNow`) on a background thread/task.
+    pub(crate) fn download_current(&mut self, cx: &mut Context<Self>) {
+        if self.downloading {
+            self.set_toast("Ya hay una descarga en curso".to_string());
+            cx.notify();
+            return;
+        }
+        match self.source.clone() {
+            Some(LoadedSource::Youtube(url)) => {
+                self.downloading = true;
+                self.download_status = Some("YouTube: resolviendo…".to_string());
+                crate::download::download_youtube(&url, self.ui_tx.clone());
+            }
+            Some(LoadedSource::Torrent(source)) => {
+                self.downloading = true;
+                self.download_status = Some("Torrent: iniciando…".to_string());
+                torrent::download(&source, self.ui_tx.clone());
+            }
+            _ => {
+                self.set_toast(
+                    "Descargar vídeo solo está disponible para YouTube y torrents".to_string(),
+                );
+            }
+        }
+        self.activity(cx);
+        cx.notify();
     }
 
     fn load_youtube(&mut self, url: &str) {
@@ -616,21 +691,25 @@ impl PlayerView {
             }
             5 => {
                 self.close_overlay(cx);
+                self.download_current(cx);
+            }
+            6 => {
+                self.close_overlay(cx);
                 self.player.zoom_delta(0.1);
                 self.activity(cx);
                 cx.notify();
             }
-            6 => {
+            7 => {
                 self.close_overlay(cx);
                 self.player.zoom_delta(-0.1);
                 self.activity(cx);
                 cx.notify();
             }
-            7 => {
+            8 => {
                 self.overlay = Some(Overlay::Stats);
                 cx.notify();
             }
-            8 => {
+            9 => {
                 self.overlay = Some(Overlay::Help);
                 cx.notify();
             }
@@ -749,6 +828,9 @@ impl Render for PlayerView {
         if has_overlay {
             root = root.child(self.render_overlay(window, cx));
         }
+        if self.download_status.is_some() {
+            root = root.child(self.render_download_status());
+        }
         if self.toast.is_some() {
             root = root.child(self.render_toast());
         }
@@ -830,6 +912,9 @@ impl PlayerView {
             }))
             .on_action(cx.listener(|this, _: &crate::ShowAspect, _w, cx| {
                 this.open_aspect_menu(cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::DownloadVideo, _w, cx| {
+                this.download_current(cx);
             }))
             .on_action(cx.listener(|this, _: &crate::ZoomIn, _w, cx| {
                 this.player.zoom_delta(0.1);
