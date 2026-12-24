@@ -196,6 +196,8 @@ enum Command {
     /// `None` resets to "auto" (container aspect).
     SetAspect { aspect: Option<String> },
     SetProperty { name: String, value: String },
+    /// Sets an mpv *option* (read at load time, e.g. `audio-file`).
+    SetOption { name: String, value: String },
     RawCommand { args: Vec<String> },
     Shutdown,
 }
@@ -402,6 +404,16 @@ impl Player {
     /// Sets an arbitrary mpv property (string form).
     pub fn set_property(&self, name: &str, value: &str) {
         self.send(Command::SetProperty {
+            name: name.to_string(),
+            value: value.to_string(),
+        });
+    }
+
+    /// Sets an mpv *option* (string form). Unlike properties, options are
+    /// consumed when the next file is loaded — e.g. `audio-file` attaches a
+    /// synchronized secondary audio track to the upcoming `loadfile`.
+    pub fn set_option(&self, name: &str, value: &str) {
+        self.send(Command::SetOption {
             name: name.to_string(),
             value: value.to_string(),
         });
@@ -896,6 +908,7 @@ unsafe fn handle_command(
                 log::warn!("set property {name} failed: {}", error_string(ret));
             }
         }
+        Command::SetOption { name, value } => set_opt(&ctx, name, value),
         Command::RawCommand { args } => {
             let c_args: Vec<CString> = args.iter().map(|a| to_c_str(a)).collect();
             let ptrs: Vec<*const libc::c_char> =
