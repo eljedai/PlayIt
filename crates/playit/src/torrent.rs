@@ -6,6 +6,7 @@
 //! source. Magnet links, `.torrent` files and torrent URLs are all accepted.
 
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use futures::channel::mpsc::UnboundedSender;
@@ -57,6 +58,65 @@ fn download_dir() -> std::path::PathBuf {
     dir
 }
 
+/// Public trackers appended to magnets so metadata resolution does not hinge
+/// on the (often dead) tracker list embedded in a site's magnet link.
+const FALLBACK_TRACKERS: &[&str] = &[
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://open.demonii.com:1337/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+    "udp://exodus.desync.com:6969/announce",
+    "udp://tracker.openbittorrent.com:6969/announce",
+    "udp://open.stealth.si:80/announce",
+    "udp://tracker.dler.org:6969/announce",
+    "udp://tracker.tiny-vps.com:6969/announce",
+    "https://tracker.gbitt.info:443/announce",
+];
+
+/// Whether `source` should be handled by the torrent backend.
+pub(crate) fn is_torrent_source(source: &str) -> bool {
+    let s = source.trim();
+    if s.starts_with("magnet:") || s.ends_with(".torrent") {
+        return true;
+    }
+    let lower = s.to_ascii_lowercase();
+    let path = lower.split(['?', '#']).next().unwrap_or("");
+    (path.starts_with("http://") || path.starts_with("https://")) && path.ends_with(".torrent")
+}
+
+/// Append the fallback trackers to a magnet link (deduplicated by tracker
+/// host). Non-magnet sources are returned unchanged.
+fn with_fallback_trackers(source: &str) -> String {
+    if !source.starts_with("magnet:") {
+        return source.to_string();
+    }
+    // URL-encode the tracker for the `tr=` query parameter.
+    let encode = |t: &str| -> String {
+        t.bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    (b as char).to_string()
+                }
+                _ => format!("%{b:02X}"),
+            })
+            .collect()
+    };
+    let lower = source.to_ascii_lowercase();
+    let mut out = source.to_string();
+    for tracker in FALLBACK_TRACKERS {
+        let host = tracker
+            .split_once("://")
+            .and_then(|(_, rest)| rest.split('/').next())
+            .unwrap_or(tracker);
+        // Skip if this tracker's host is already in the magnet.
+        if lower.contains(&host.to_ascii_lowercase()) {
+            continue;
+        }
+        out.push_str("&tr=");
+        out.push_str(&encode(tracker));
+    }
+    out
+}
+
 /// Start loading `source` (magnet link, `.torrent` path or torrent URL) in the
 /// background. On success the resolved `http://127.0.0.1:<port>/` URL is handed
 /// to `player` and a toast is sent; on failure only a toast is sent.
@@ -67,14 +127,27 @@ pub(crate) fn load(source: &str, player: Arc<Player>, ui_tx: UnboundedSender<UiE
     let handle = mgr.rt.handle().clone();
     let source = source.to_string();
     handle.spawn(async move {
-        let result = resolve_and_serve(&mgr.session, &download_dir(), &source).await;
+        log::info!("cargando torrent: {}", source.chars().take(120).collect::<String>());
+        let result = tokio::time::timeout(
+            Duration::from_secs(120),
+            resolve_and_serve(&mgr.session, &download_dir(), &source),
+        )
+        .await;
         match result {
-            Ok(url) => {
+            Ok(Ok(url)) => {
+                log::info!("torrent listo: {url}");
                 player.load(&url);
                 let _ = ui_tx.unbounded_send(UiEvent::Toast(format!("Torrent listo: {url}")));
             }
-            Err(e) => {
+            Ok(Err(e)) => {
+                log::error!("error de torrent: {e:#}");
                 let _ = ui_tx.unbounded_send(UiEvent::Toast(format!("Torrent: {e:#}")));
+            }
+            Err(_) => {
+                log::error!("tiempo agotado resolviendo metadata del torrent");
+                let _ = ui_tx.unbounded_send(UiEvent::Toast(
+                    "Torrent: tiempo agotado resolviendo la metadata".to_string(),
+                ));
             }
         }
     });
@@ -87,7 +160,8 @@ async fn resolve_and_serve(
     output_dir: &std::path::Path,
     source: &str,
 ) -> Result<String> {
-    let add = AddTorrent::from_cli_argument(source).context("no se pudo leer el torrent")?;
+    let enhanced = with_fallback_trackers(source);
+    let add = AddTorrent::from_cli_argument(&enhanced).context("no se pudo leer el torrent")?;
     let resp = session
         .add_torrent(
             add,
@@ -182,7 +256,8 @@ async fn download_torrent(
     std::fs::create_dir_all(dest_root)
         .with_context(|| format!("no se pudo crear {}", dest_root.display()))?;
 
-    let add = AddTorrent::from_cli_argument(source).context("no se pudo leer el torrent")?;
+    let enhanced = with_fallback_trackers(source);
+    let add = AddTorrent::from_cli_argument(&enhanced).context("no se pudo leer el torrent")?;
     let folder = crate::download::unique_dir_path(dest_root, &torrent_folder_name(source));
     let resp = session
         .add_torrent(
@@ -455,6 +530,20 @@ fn parse_range(spec: &str, total: u64) -> Option<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_torrent_sources_and_adds_fallback_trackers() {
+        assert!(is_torrent_source("magnet:?xt=urn:btih:abc"));
+        assert!(is_torrent_source("/tmp/x.torrent"));
+        assert!(is_torrent_source("https://example.com/movie.torrent?token=1"));
+        assert!(!is_torrent_source("https://example.com/stream.m3u8"));
+        assert!(!is_torrent_source("/tmp/x.mp4"));
+
+        let m = with_fallback_trackers("magnet:?xt=urn:btih:abc&dn=Test&tr=udp%3A%2F%2Fmy.tracker%3A1337");
+        assert!(m.contains("tr=udp%3A%2F%2Fmy.tracker%3A1337"));
+        assert!(m.contains("tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce"));
+        assert_eq!(with_fallback_trackers("/tmp/x.torrent"), "/tmp/x.torrent");
+    }
 
     #[test]
     fn parses_ranges() {

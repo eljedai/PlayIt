@@ -1899,14 +1899,15 @@ fn menu_hover_switches_submenus() {
                 return false;
             };
             e.update(cx, |v, cx| {
-                // Without audio/subtitle tracks those entries do not exist.
+                // Audio/Subtítulos submenus are always in the menu even with
+                // no tracks (only their quick icons are conditional).
                 v.open_menu(None, cx);
                 let bare = v.visible_menu_items();
-                if bare.contains(&2) || bare.contains(&3) || bare.len() != 11 {
+                if !bare.contains(&2) || !bare.contains(&3) || bare.len() != 13 {
                     return false;
                 }
                 v.hover_menu_item(2, cx);
-                if v.submenu.is_some() || v.menu_selected != 0 {
+                if v.submenu != Some(Submenu::AudioTracks) || v.menu_selected != 2 {
                     return false;
                 }
                 // Add audio + subtitle tracks (as mpv reports them).

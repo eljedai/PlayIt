@@ -36,8 +36,11 @@ reproducción y picture-in-picture.
     al vuelo **sin perder la posición de reproducción** (sigue por donde
     iba).
   - El audio es siempre la mejor pista (prefiriendo la pista por defecto).
-- **Torrents**: streaming desde enlaces *magnet*, archivos `.torrent` o URLs,
-  usando `librqbit` servido por un servidor HTTP local con soporte `Range`.
+- **Torrents**: streaming desde enlaces *magnet*, archivos `.torrent` o URLs
+  `.torrent`, usando `librqbit` servido por un servidor HTTP local con soporte
+  `Range`. A los *magnet* sin trackers útiles se les añaden trackers públicos
+  de respaldo y la resolución de metadata tiene tiempo límite (con aviso si
+  falla).
 - **Descargar vídeo** (`D` o menú contextual): guarda en la **carpeta de
   descargas del usuario** (`$XDG_DOWNLOAD_DIR`, p. ej. `~/Descargas`).
   - **YouTube** a máxima calidad siempre: mejor resolución/fps disponible y
@@ -84,8 +87,8 @@ reproducción y picture-in-picture.
   alterna pantalla completa.
 - **Menú contextual por submenús** (clic derecho, botón `⋮` o `Shift+F10`):
   - Abrir archivo… · Abrir URL / torrent…
-  - **Audio ›** y **Subtítulos ›** (solo si el medio tiene esas pistas, con
-    las pistas que haya; incluyen «Sin audio» / «Sin subtítulos») ·
+  - **Audio ›** y **Subtítulos ›** (siempre en el menú; listan las pistas
+    que haya e incluyen «Sin audio» / «Sin subtítulos») ·
     **Relación de aspecto ›** (Auto, 16:9, 4:3, 1:1, 16:10, 2.35:1) ·
     **Calidad de YouTube ›** · **Lista de reproducción ›** · **Zoom ›**
   - Descargar vídeo · Estadísticas · Información de PlayIt · Salir

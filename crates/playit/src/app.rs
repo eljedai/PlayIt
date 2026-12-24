@@ -673,8 +673,8 @@ impl PlayerView {
             return;
         }
 
-        // Torrent: magnet link or a path to a .torrent file.
-        if source.starts_with("magnet:") || source.ends_with(".torrent") {
+        // Torrent: magnet link, .torrent path or http(s) .torrent URL.
+        if torrent::is_torrent_source(source) {
             self.source = Some(LoadedSource::Torrent(source.to_string()));
             self.load_torrent(source);
             return;
@@ -1071,18 +1071,11 @@ impl PlayerView {
         }
     }
 
-    /// Context-menu entries visible right now: Audio / Subtítulos only when
-    /// the current media actually has such tracks.
+    /// Context-menu entries visible right now. Audio and Subtítulos are
+    /// always available (their quick-access icons on the control bar only
+    /// appear when the current media actually has such tracks).
     pub(crate) fn visible_menu_items(&self) -> Vec<usize> {
-        let has_audio = self.state.tracks_of(TrackKind::Audio).next().is_some();
-        let has_subtitles = self.state.tracks_of(TrackKind::Subtitle).next().is_some();
-        (0..MENU_ITEMS.len())
-            .filter(|i| match i {
-                2 => has_audio,
-                3 => has_subtitles,
-                _ => true,
-            })
-            .collect()
+        (0..MENU_ITEMS.len()).collect()
     }
 
     /// Mouse hover over a context-menu entry: highlight it and open (or
