@@ -14,7 +14,7 @@
 
 <p align="center">
   <a href="https://github.com/eljedai/PlayIt/releases/latest">
-    <img src="https://img.shields.io/badge/Descargar-Binario-22D3EE?style=for-the-badge" alt="Descargar binario">
+    <img src="https://img.shields.io/badge/Descargar-AppImage-22D3EE?style=for-the-badge" alt="Descargar AppImage">
   </a>
   <a href="#compilar">
     <img src="https://img.shields.io/badge/Compilar-Cargo-EA580C?style=for-the-badge&logo=rust&logoColor=white" alt="Compilar con Cargo">
@@ -50,9 +50,20 @@ PlayIt es un reproductor multimedia para **Linux** escrito en **Rust** con inter
 
 ## Instalación
 
-### Dependencias del sistema
+### AppImage (recomendado)
 
-PlayIt necesita **mpv/libmpv** para reproducir. Para **descargar vídeos de YouTube** necesita además **ffmpeg**; el resto (YouTube, torrents, listas, etc.) ya va incluido en la app.
+Descarga el AppImage desde [Releases](https://github.com/eljedai/PlayIt/releases/latest), hazlo ejecutable y ejecútalo:
+
+```bash
+chmod +x PlayIt-1.0.0-x86_64.AppImage
+./PlayIt-1.0.0-x86_64.AppImage
+```
+
+El AppImage es **autocontenido**: incluye `libmpv` y `ffmpeg`, así que no hace falta instalar nada más.
+
+### Dependencias del sistema (solo binario suelto)
+
+Si usas el binario suelto en vez del AppImage, PlayIt necesita **mpv/libmpv** para reproducir. Para **descargar vídeos de YouTube** necesita además **ffmpeg**; el resto (YouTube, torrents, listas, etc.) ya va incluido en la app.
 
 **CachyOS / Arch Linux**
 
@@ -75,7 +86,7 @@ sudo dnf install mpv ffmpeg
 
 > En Fedora, si `ffmpeg` no está en los repositorios activados, instálalo desde RPM Fusion.
 
-### Ejecutar el binario
+### Ejecutar el binario suelto
 
 Descarga el binario desde [Releases](https://github.com/eljedai/PlayIt/releases/latest), hazlo ejecutable y ejecútalo:
 
@@ -100,15 +111,15 @@ Si prefieres compilarlo tú mismo necesitas **Rust 1.85 o superior (edición 202
 **CachyOS / Arch Linux**
 
 ```bash
-sudo pacman -S --needed rust pkgconf base-devel openssl freetype2 fontconfig \
-  wayland libxkbcommon libxkbcommon-x11 libxcb libx11
+sudo pacman -S --needed rust pkgconf base-devel mpv ffmpeg openssl freetype2 \
+  fontconfig wayland libxkbcommon libxkbcommon-x11 libxcb libx11
 ```
 
 **Debian / Ubuntu**
 
 ```bash
 sudo apt update
-sudo apt install build-essential pkg-config libmpv-dev libssl-dev \
+sudo apt install build-essential pkg-config mpv ffmpeg libmpv-dev libssl-dev \
   libfreetype-dev libfontconfig-dev libwayland-dev libxkbcommon-dev \
   libxkbcommon-x11-dev libx11-dev libxcb1-dev
 ```
@@ -116,7 +127,7 @@ sudo apt install build-essential pkg-config libmpv-dev libssl-dev \
 **Fedora**
 
 ```bash
-sudo dnf install gcc pkgconf-pkg-config mpv-libs-devel openssl-devel \
+sudo dnf install gcc pkgconf-pkg-config mpv ffmpeg mpv-libs-devel openssl-devel \
   freetype-devel fontconfig-devel wayland-devel libxkbcommon-devel \
   libxkbcommon-x11-devel libX11-devel libxcb-devel
 ```

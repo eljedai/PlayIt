@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=PlayIt
+Comment=Reproductor multimedia para Linux
+Exec=playit %U
+Icon=playit
+Terminal=false
+Categories=AudioVideo;Video;AudioVideoEditing;Player;
+MimeType=video/*;audio/*;application/x-matroska;application/x-bittorrent;x-scheme-handler/magnet;x-scheme-handler/http;x-scheme-handler/https;text/x-mpegurl;audio/x-mpegurl;application/vnd.apple.mpegurl;
+StartupWMClass=playit
