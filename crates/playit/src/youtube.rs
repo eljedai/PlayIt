@@ -524,7 +524,7 @@ mod tests {
 
     /// Live-network check of the full resolution path (innertube-rs, MWEB
     /// client). Not part of the default suite: run with
-    /// `cargo test -p playnow -- --ignored`.
+    /// `cargo test -p playit -- --ignored`.
     #[test]
     #[ignore]
     fn resolves_real_video() {

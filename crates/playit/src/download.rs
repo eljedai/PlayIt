@@ -7,8 +7,8 @@
 //!   Opus/AAC audio).
 //! * **Torrent**: handled by [`crate::torrent::download`].
 //!
-//! Destination: `$XDG_VIDEOS_DIR/PlayNow` (from `~/.config/user-dirs.dirs`,
-//! e.g. `~/Vídeos/PlayNow`), falling back to `~/Videos/PlayNow`.
+//! Destination: the user's downloads folder (`$XDG_DOWNLOAD_DIR` from
+//! `~/.config/user-dirs.dirs`, e.g. `~/Descargas`).
 
 use std::fs;
 use std::io::{BufRead as _, BufReader, Read as _};
@@ -24,52 +24,6 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use futures::channel::mpsc::UnboundedSender;
 
 use crate::app::UiEvent;
-
-// -- destination paths ------------------------------------------------------
-
-/// Videos directory (XDG). Reads `XDG_VIDEOS_DIR` from `user-dirs.dirs` so
-/// localized folders (`~/Vídeos`) are honoured; falls back to `~/Videos`.
-pub(crate) fn videos_dir() -> PathBuf {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    let config = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".config"));
-    if let Ok(contents) = fs::read_to_string(config.join("user-dirs.dirs")) {
-        if let Some(dir) = parse_user_dirs(&contents, &home) {
-            return dir;
-        }
-    }
-    let videos = home.join("Videos");
-    if videos.is_dir() { videos } else { home }
-}
-
-/// Parse `XDG_VIDEOS_DIR="..."` from the contents of `user-dirs.dirs`.
-/// `$HOME` is expanded; relative paths are ignored.
-fn parse_user_dirs(contents: &str, home: &Path) -> Option<PathBuf> {
-    for line in contents.lines() {
-        let line = line.trim();
-        let Some(value) = line.strip_prefix("XDG_VIDEOS_DIR=") else {
-            continue;
-        };
-        let value = value.trim().trim_matches('"');
-        if let Some(rest) = value.strip_prefix("$HOME") {
-            return Some(home.join(rest.trim_start_matches('/')));
-        }
-        if value.starts_with('/') {
-            return Some(PathBuf::from(value));
-        }
-    }
-    None
-}
-
-/// Directory downloads are written to: `<videos>/PlayNow` (created on demand).
-pub(crate) fn downloads_dir() -> PathBuf {
-    let dir = videos_dir().join("PlayNow");
-    let _ = fs::create_dir_all(&dir);
-    dir
-}
 
 /// Make a title/filename safe: forbidden path characters and control chars
 /// become spaces, whitespace collapses, leading/trailing dots and spaces are
@@ -164,7 +118,7 @@ pub(crate) fn download_youtube(source: &str, ui_tx: UnboundedSender<UiEvent>) {
         .name("yt-download".into())
         .spawn(move || {
             let progress_tx = tx.clone();
-            let result = run_youtube_download(&source, &downloads_dir(), move |msg| {
+            let result = run_youtube_download(&source, &crate::paths::downloads_dir(), move |msg| {
                 let _ = progress_tx.unbounded_send(UiEvent::DownloadProgress(msg));
             });
             let _ = tx.unbounded_send(UiEvent::DownloadFinished(
@@ -663,23 +617,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_xdg_videos_dir() {
-        let home = Path::new("/home/ana");
-        let cfg = "# comentario\nXDG_DOWNLOAD_DIR=\"$HOME/Descargas\"\nXDG_VIDEOS_DIR=\"$HOME/Vídeos\"\n";
-        assert_eq!(parse_user_dirs(cfg, home), Some(home.join("Vídeos")));
-        assert_eq!(
-            parse_user_dirs("XDG_VIDEOS_DIR=\"/data/videos\"\n", home),
-            Some(PathBuf::from("/data/videos"))
-        );
-        assert_eq!(
-            parse_user_dirs("XDG_VIDEOS_DIR=\"$HOME\"\n", home),
-            Some(home.to_path_buf())
-        );
-        assert_eq!(parse_user_dirs("XDG_MUSIC_DIR=\"$HOME/Música\"\n", home), None);
-        assert_eq!(parse_user_dirs("XDG_VIDEOS_DIR=\"relative/path\"\n", home), None);
-    }
-
-    #[test]
     fn sanitizes_titles() {
         assert_eq!(
             sanitize_filename("AC/DC: Live in \"París\"?"),
@@ -694,7 +631,7 @@ mod tests {
 
     #[test]
     fn unique_paths_avoid_collisions() {
-        let dir = std::env::temp_dir().join(format!("playnow-dl-unique-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("playit-dl-unique-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
@@ -735,13 +672,13 @@ mod tests {
     /// Live-network end-to-end download at maximum quality. By default a
     /// small Short (720x1280); set `PLAYNOW_YT_TEST_URL` to try another video
     /// (the resolution check is then skipped). Run with:
-    /// `cargo test -p playnow downloads_real_youtube -- --ignored --nocapture`.
+    /// `cargo test -p playit downloads_real_youtube -- --ignored --nocapture`.
     #[test]
     #[ignore]
     fn downloads_real_youtube_video_at_max_quality() {
         let default_url = "https://www.youtube.com/watch?v=ageWrG_6qqc";
         let url = std::env::var("PLAYNOW_YT_TEST_URL").unwrap_or_else(|_| default_url.to_string());
-        let dir = std::env::temp_dir().join(format!("playnow-dl-real-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("playit-dl-real-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let msgs = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let msgs_ref = Arc::clone(&msgs);

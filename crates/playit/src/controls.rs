@@ -444,7 +444,7 @@ impl PlayerView {
 }
 
 /// Format seconds as `M:SS` or `H:MM:SS`.
-fn fmt_time(secs: f64) -> String {
+pub(crate) fn fmt_time(secs: f64) -> String {
     if secs < 0.0 || secs.is_nan() || secs.is_infinite() {
         return "--:--".to_string();
     }

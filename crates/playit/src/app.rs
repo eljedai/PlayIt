@@ -10,7 +10,7 @@ use gpui::prelude::*;
 use gpui::*;
 use mpv_engine::{Event, Player, State, TrackKind, VideoFrame};
 
-use crate::{pip, torrent, youtube};
+use crate::{pip, playlist, positions, shortcuts, torrent, youtube};
 
 /// Events delivered to the UI thread. The engine forwards [`Event`]s through
 /// the same channel as a low-frequency tick (for control auto-hide / toast
@@ -21,6 +21,8 @@ pub(crate) enum UiEvent {
     Toast(String),
     /// A path chosen by the native file chooser (portal/kdialog/zenity).
     FilePicked(String),
+    /// A path chosen to be appended to the playlist.
+    PlaylistFilePicked(String),
     /// A YouTube URL was probed on the helper thread: (load generation,
     /// result). The generation guards against stale results — if the user
     /// started another load while the probe was in flight, the UI thread
@@ -56,6 +58,12 @@ pub(crate) enum Overlay {
     Submenu(Submenu),
     /// YouTube quality chooser shown when a YouTube URL is detected.
     QualityPicker,
+    /// "Continue from where you left / start over" dialog.
+    Resume,
+    /// About / app information.
+    About,
+    /// Waiting for the user to press a new shortcut combination.
+    CaptureShortcut,
 }
 
 /// Lists that can be shown as a flyout submenu or a quick popup.
@@ -65,21 +73,26 @@ pub(crate) enum Submenu {
     Quality,
     AudioTracks,
     Subtitles,
+    Zoom,
+    Playlist,
+    Shortcuts,
 }
 
 /// Entries of the context menu: (icon, label). Order matters — the keyboard
 /// handler and [`PlayerView::activate_menu_item`] switch on these indices.
-pub(crate) const MENU_ITEMS: [(&str, &str); 12] = [
+pub(crate) const MENU_ITEMS: [(&str, &str); 14] = [
     ("📁", "Abrir archivo…"),
     ("🔗", "Abrir URL / torrent…"),
-    ("📋", "Pegar y abrir"),
-    ("🎧", "Pistas y subtítulos"),
+    ("🔊", "Audio"),
+    ("💬", "Subtítulos"),
     ("📐", "Relación de aspecto"),
     ("🎞", "Calidad de YouTube"),
+    ("📃", "Lista de reproducción"),
+    ("🔍", "Zoom"),
+    ("⌨", "Atajos de teclado"),
     ("⬇", "Descargar vídeo"),
-    ("🔍", "Acercar (zoom +)"),
-    ("🔎", "Alejar (zoom −)"),
     ("📊", "Estadísticas"),
+    ("ℹ", "Información de PlayIt"),
     ("❓", "Ayuda"),
     ("🚪", "Salir"),
 ];
@@ -162,6 +175,29 @@ pub(crate) struct PlayerView {
     pub(crate) pip: Option<pip::PiPState>,
     /// True while the PiP window is being created.
     pub(crate) pip_pending: bool,
+    /// Playlist entries (from M3U/M3U8 files, multi-file drops or the
+    /// playlist submenu).
+    pub(crate) playlist: Vec<playlist::PlaylistEntry>,
+    /// Index of the playlist entry currently playing (`None` when the media
+    /// was opened outside the playlist or the list finished).
+    pub(crate) playlist_index: Option<usize>,
+    /// Keyboard shortcuts parallel to [`shortcuts::SHORTCUTS`].
+    pub(crate) shortcut_keys: Vec<String>,
+    /// Index of the shortcut currently being re-captured, if any.
+    pub(crate) capture_shortcut: Option<usize>,
+    /// Remembered playback positions.
+    pub(crate) positions: positions::PositionStore,
+    /// Key under which the current media's position is remembered.
+    pub(crate) playback_key: Option<String>,
+    /// Position to seek to automatically after the next load (e.g. when the
+    /// YouTube quality is changed while playing).
+    pub(crate) pending_resume: Option<f64>,
+    /// Saved position offered in the resume dialog.
+    pub(crate) resume_position: Option<f64>,
+    /// Highlighted option in the resume dialog (0 = continuar, 1 = reiniciar).
+    pub(crate) resume_selected: usize,
+    /// Last position written to the positions file (throttles disk writes).
+    last_saved_pos: f64,
 }
 
 impl PlayerView {
@@ -205,6 +241,16 @@ impl PlayerView {
             download_status: None,
             pip: None,
             pip_pending: false,
+            playlist: Vec::new(),
+            playlist_index: None,
+            shortcut_keys: shortcuts::load_keys(),
+            capture_shortcut: None,
+            positions: positions::PositionStore::load(),
+            playback_key: None,
+            pending_resume: None,
+            resume_position: None,
+            resume_selected: 0,
+            last_saved_pos: 0.0,
         };
 
         // Drive the UI from the engine/helper channel. The future is polled on
@@ -238,6 +284,8 @@ impl PlayerView {
                 Some(Overlay::Menu) => view.handle_menu_keystroke(ev, cx),
                 Some(Overlay::Submenu(kind)) => view.handle_quick_submenu_keystroke(kind, ev, cx),
                 Some(Overlay::QualityPicker) => view.handle_quality_picker_keystroke(ev, cx),
+                Some(Overlay::Resume) => view.handle_resume_keystroke(ev, cx),
+                Some(Overlay::CaptureShortcut) => view.handle_capture_keystroke(ev, cx),
                 _ => false,
             });
             if handled {
@@ -287,6 +335,10 @@ impl PlayerView {
             }
             UiEvent::FilePicked(path) => {
                 self.begin_load(&path);
+                cx.notify();
+            }
+            UiEvent::PlaylistFilePicked(path) => {
+                self.add_to_playlist_from_path(&path);
                 cx.notify();
             }
             UiEvent::YoutubeProbed(generation, result) => {
@@ -368,13 +420,44 @@ impl PlayerView {
                     log::info!("adjuntando pista de audio externa (YouTube)");
                     self.player.raw_command(&["audio-add", &audio]);
                 }
+                if let Some(pos) = self.pending_resume.take() {
+                    // Reload for a quality/playlist change: carry on from the
+                    // same position instead of restarting.
+                    if pos > 1.0 {
+                        log::info!("continuando en {pos:.1}s tras recargar");
+                        self.player.seek_absolute(pos);
+                        self.last_saved_pos = pos;
+                    }
+                } else if let Some(key) = self.playback_key.clone() {
+                    if let Some(saved) = self.positions.get(&key) {
+                        let dur = self.state.duration.unwrap_or(0.0);
+                        if saved > 5.0 && (dur <= 0.0 || saved < dur - 3.0) {
+                            // Remembered position: pause and ask before
+                            // playing on (continue vs. start over).
+                            self.player.pause();
+                            self.resume_position = Some(saved);
+                            self.resume_selected = 0;
+                            self.overlay = Some(Overlay::Resume);
+                            self.activity(cx);
+                        }
+                    }
+                }
                 let name = self.current_name();
                 self.set_toast(format!("Reproduciendo: {name}"));
                 cx.notify();
             }
             Event::EndFile { eof } => {
                 if eof {
-                    self.set_toast("Reproducción finalizada".to_string());
+                    // Finished: forget the remembered position (nothing to
+                    // resume) and advance the playlist if there is a next item.
+                    self.remember_position();
+                    if let Some(key) = self.playback_key.take() {
+                        self.positions.remove(&key);
+                        self.positions.save();
+                    }
+                    if !self.play_next_in_playlist() {
+                        self.set_toast("Reproducción finalizada".to_string());
+                    }
                 }
                 cx.notify();
             }
@@ -388,6 +471,22 @@ impl PlayerView {
 
     fn handle_tick(&mut self, now: Instant, cx: &mut Context<Self>) {
         let mut dirty = false;
+
+        // Remember the playback position (in memory every tick; flush to
+        // disk every ~2 s of video time).
+        if self.playback_key.is_some()
+            && self.state.file_loaded
+            && !self.state.paused
+            && self.overlay != Some(Overlay::Resume)
+        {
+            self.remember_position();
+            if let Some(pos) = self.state.time_pos {
+                if (pos - self.last_saved_pos).abs() >= 2.0 {
+                    self.last_saved_pos = pos;
+                    self.positions.save();
+                }
+            }
+        }
 
         // Auto-hide the controls while playing with no modal open.
         if self.show_controls
@@ -431,7 +530,7 @@ impl PlayerView {
     // -- helpers -----------------------------------------------------------
 
     /// Display name for the current media (title, else file name, else path).
-    fn current_name(&self) -> String {
+    pub(crate) fn current_name(&self) -> String {
         if let Some(t) = &self.media_label {
             return t.clone();
         }
@@ -444,15 +543,15 @@ impl PlayerView {
                 .map(|f| f.to_string_lossy().into_owned())
                 .unwrap_or_else(|| p.clone());
         }
-        "PlayNow".to_string()
+        "PlayIt".to_string()
     }
 
     fn window_title(&self) -> String {
         let name = self.current_name();
-        if name == "PlayNow" {
-            "PlayNow".to_string()
+        if name == "PlayIt" {
+            "PlayIt".to_string()
         } else {
-            format!("{name} — PlayNow")
+            format!("{name} — PlayIt")
         }
     }
 
@@ -461,14 +560,25 @@ impl PlayerView {
         self.show_controls || self.state.paused || self.overlay.is_some() || !self.state.file_loaded
     }
 
-    /// Start loading a source: a local file, a YouTube URL, a magnet link or a
-    /// .torrent path. YouTube probing/torrent resolution happens on a helper
-    /// thread.
+    /// Start loading a source chosen by the user: a local file, a playlist
+    /// file (M3U/M3U8), a YouTube URL, a magnet link or a .torrent path.
+    /// Clears the current playlist.
     pub(crate) fn begin_load(&mut self, source: &str) {
+        self.playlist.clear();
+        self.playlist_index = None;
+        self.begin_load_internal(source, true);
+    }
+
+    /// Load a source; `allow_playlist_file` enables interpreting a local
+    /// .m3u/.m3u8 file as a playlist (false when loading a playlist entry).
+    fn begin_load_internal(&mut self, source: &str, allow_playlist_file: bool) {
         let source = source.trim();
         if source.is_empty() {
             return;
         }
+
+        // Persist the current media's position before switching.
+        self.remember_position();
 
         // Any new load invalidates pending async results (YouTube probes,
         // torrent metadata), the state derived from the previous media and
@@ -479,15 +589,49 @@ impl PlayerView {
         self.youtube_probe = None;
         self.youtube_quality_choice = 0;
         self.submenu = None;
+        self.capture_shortcut = None;
+        self.playback_key = None;
+        self.pending_resume = None;
+        self.resume_position = None;
+        self.last_saved_pos = 0.0;
         if matches!(
             self.overlay,
-            Some(Overlay::Menu) | Some(Overlay::Submenu(_)) | Some(Overlay::QualityPicker)
+            Some(Overlay::Menu)
+                | Some(Overlay::Submenu(_))
+                | Some(Overlay::QualityPicker)
+                | Some(Overlay::Resume)
+                | Some(Overlay::CaptureShortcut)
         ) {
             self.overlay = None;
         }
         // Aspect ratio starts at auto (the media's own ratio) for every load.
         self.aspect_choice = 0;
         self.player.set_aspect(None);
+
+        // Local M3U/M3U8 playlist file?
+        if allow_playlist_file && playlist::is_playlist_path(source) {
+            match playlist::load_file(std::path::Path::new(source)) {
+                Ok(Some(entries)) if !entries.is_empty() => {
+                    let count = entries.len();
+                    let first = entries[0].source.clone();
+                    self.playlist = entries;
+                    self.playlist_index = Some(0);
+                    self.set_toast(format!("Lista de reproducción: {count} elemento(s)"));
+                    self.begin_load_internal(&first, false);
+                    return;
+                }
+                Ok(Some(_)) => {
+                    self.set_toast("La lista de reproducción está vacía".to_string());
+                    return;
+                }
+                // HLS .m3u8: let mpv play the file itself.
+                Ok(None) => {}
+                Err(e) => {
+                    self.set_toast(format!("Lista: {e}"));
+                    return;
+                }
+            }
+        }
 
         // Torrent: magnet link or a path to a .torrent file.
         if source.starts_with("magnet:") || source.ends_with(".torrent") {
@@ -507,12 +651,89 @@ impl PlayerView {
         // Everything else (local paths, plain http(s) streams, …) goes straight
         // to mpv, which handles a wide range of protocols and containers.
         self.source = Some(LoadedSource::Other);
+        self.playback_key = positions::position_key(source);
         self.set_toast(format!("Cargando: {source}"));
         self.player.load(source);
     }
 
+    // -- playback position memory --------------------------------------------
+
+    /// Store the current media's position in the in-memory store.
+    fn remember_position(&mut self) {
+        let Some(key) = self.playback_key.clone() else {
+            return;
+        };
+        if !self.state.file_loaded {
+            return;
+        }
+        if let Some(pos) = self.state.time_pos {
+            if pos > 1.0 {
+                self.positions.set(&key, pos);
+            }
+        }
+    }
+
+    /// Playlist management -------------------------------------------------
+
+    /// Play entry `index` of the current playlist.
+    pub(crate) fn play_playlist_index(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(entry) = self.playlist.get(index).cloned() else {
+            return;
+        };
+        self.playlist_index = Some(index);
+        self.begin_load_internal(&entry.source, false);
+        self.activity(cx);
+        cx.notify();
+    }
+
+    /// Advance to the next playlist entry after EOF; returns false when the
+    /// list is empty or finished.
+    fn play_next_in_playlist(&mut self) -> bool {
+        if self.playlist.is_empty() {
+            return false;
+        }
+        let next = match self.playlist_index {
+            Some(i) => i + 1,
+            None => 0,
+        };
+        if next >= self.playlist.len() {
+            self.playlist_index = None;
+            return false;
+        }
+        let source = self.playlist[next].source.clone();
+        self.playlist_index = Some(next);
+        self.begin_load_internal(&source, false);
+        true
+    }
+
+    /// Append a picked file (or the entries of a picked M3U/M3U8) to the
+    /// playlist (native chooser "Añadir archivo…").
+    pub(crate) fn add_to_playlist_from_path(&mut self, path: &str) {
+        if playlist::is_playlist_path(path) {
+            match playlist::load_file(std::path::Path::new(path)) {
+                Ok(Some(entries)) => {
+                    let count = entries.len();
+                    self.playlist.extend(entries);
+                    self.set_toast(format!("Añadidos {count} elemento(s) a la lista"));
+                    return;
+                }
+                Ok(None) => {
+                    // HLS file: add as a single entry.
+                }
+                Err(e) => {
+                    self.set_toast(format!("Lista: {e}"));
+                    return;
+                }
+            }
+        }
+        let entry = playlist::PlaylistEntry::new(path.to_string(), None);
+        let label = entry.label();
+        self.playlist.push(entry);
+        self.set_toast(format!("Añadido a la lista: {label}"));
+    }
+
     /// Download the currently loaded YouTube video or torrent to the user's
-    /// videos folder (`$XDG_VIDEOS_DIR/PlayNow`) on a background thread/task.
+    /// downloads folder (`$XDG_DOWNLOAD_DIR`, e.g. `~/Descargas`) on a background thread/task.
     pub(crate) fn download_current(&mut self, cx: &mut Context<Self>) {
         if self.downloading {
             self.set_toast("Ya hay una descarga en curso".to_string());
@@ -683,8 +904,11 @@ impl PlayerView {
         match kind {
             Submenu::Aspect => "Relación de aspecto",
             Submenu::Quality => "Calidad de YouTube",
-            Submenu::AudioTracks => "Pista de audio",
+            Submenu::AudioTracks => "Audio",
             Submenu::Subtitles => "Subtítulos",
+            Submenu::Zoom => "Zoom",
+            Submenu::Playlist => "Lista de reproducción",
+            Submenu::Shortcuts => "Atajos de teclado",
         }
     }
 
@@ -722,10 +946,61 @@ impl PlayerView {
                     TrackKind::Subtitle => self.state.sid,
                     TrackKind::Video => 0,
                 };
-                let mut rows = vec![("Ninguno".to_string(), selected <= 0)];
+                let none_label = if kind == Submenu::Subtitles {
+                    "Sin subtítulos"
+                } else {
+                    "Sin audio"
+                };
+                let mut rows = vec![(none_label.to_string(), selected <= 0)];
                 for t in self.state.tracks_of(tk) {
                     rows.push((crate::overlays::track_label(t), t.id == selected));
                 }
+                rows
+            }
+            Submenu::Zoom => {
+                let key = |id: &str| {
+                    shortcuts::index_of(id)
+                        .and_then(|i| self.shortcut_keys.get(i))
+                        .map(|k| shortcuts::pretty_key(k))
+                        .unwrap_or_default()
+                };
+                vec![
+                    (format!("Acercar  ·  {}", key("zoom_in")), false),
+                    (format!("Alejar  ·  {}", key("zoom_out")), false),
+                    ("Restablecer zoom".to_string(), false),
+                ]
+            }
+            Submenu::Playlist => {
+                let mut rows: Vec<(String, bool)> = self
+                    .playlist
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| {
+                        (
+                            format!("{}. {}", i + 1, e.label()),
+                            self.playlist_index == Some(i),
+                        )
+                    })
+                    .collect();
+                rows.push(("＋ Añadir archivo actual".to_string(), false));
+                rows.push(("＋ Añadir archivo…".to_string(), false));
+                rows.push(("🗑 Vaciar lista".to_string(), false));
+                rows
+            }
+            Submenu::Shortcuts => {
+                let mut rows: Vec<(String, bool)> = shortcuts::SHORTCUTS
+                    .iter()
+                    .enumerate()
+                    .map(|(i, spec)| {
+                        let key = self
+                            .shortcut_keys
+                            .get(i)
+                            .map(|k| shortcuts::pretty_key(k))
+                            .unwrap_or_default();
+                        (format!("{}  ·  {key}", spec.label), false)
+                    })
+                    .collect();
+                rows.push(("↺ Restablecer atajos".to_string(), false));
                 rows
             }
         }
@@ -803,7 +1078,95 @@ impl PlayerView {
                 self.activity(cx);
                 cx.notify();
             }
+            Submenu::Zoom => {
+                match index {
+                    0 => self.player.zoom_delta(0.1),
+                    1 => self.player.zoom_delta(-0.1),
+                    _ => self.player.set_zoom(0.0),
+                }
+                self.submenu = None;
+                self.overlay = None;
+                self.activity(cx);
+                cx.notify();
+            }
+            Submenu::Playlist => {
+                let len = self.playlist.len();
+                if index < len {
+                    self.submenu = None;
+                    self.overlay = None;
+                    self.play_playlist_index(index, cx);
+                    return;
+                }
+                match index - len {
+                    0 => self.add_current_to_playlist(cx),
+                    1 => {
+                        // Choose a file to append to the playlist.
+                        self.submenu = None;
+                        self.overlay = None;
+                        let start = self
+                            .state
+                            .path
+                            .as_deref()
+                            .map(PathBuf::from)
+                            .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+                        crate::native_dialog::open_for_playlist(self.ui_tx.clone(), start.as_deref());
+                        self.activity(cx);
+                        cx.notify();
+                    }
+                    _ => {
+                        self.playlist.clear();
+                        self.playlist_index = None;
+                        self.set_toast("Lista de reproducción vaciada".to_string());
+                        cx.notify();
+                    }
+                }
+            }
+            Submenu::Shortcuts => {
+                let len = shortcuts::SHORTCUTS.len();
+                if index == len {
+                    self.shortcut_keys = shortcuts::default_keys();
+                    if let Err(e) = shortcuts::save_keys(&self.shortcut_keys) {
+                        log::warn!("no se guardaron los atajos: {e:#}");
+                    }
+                    shortcuts::apply(cx, &self.shortcut_keys);
+                    self.set_toast("Atajos restablecidos".to_string());
+                    self.submenu = Some(Submenu::Shortcuts);
+                    self.submenu_selected = 0;
+                    cx.notify();
+                } else if index < len {
+                    self.capture_shortcut = Some(index);
+                    self.overlay = Some(Overlay::CaptureShortcut);
+                    cx.notify();
+                }
+            }
         }
+    }
+
+    /// Append the currently playing media to the playlist.
+    fn add_current_to_playlist(&mut self, cx: &mut Context<Self>) {
+        let source = match &self.source {
+            Some(LoadedSource::Youtube(url)) => Some(url.clone()),
+            Some(LoadedSource::Torrent(src)) => Some(src.clone()),
+            Some(LoadedSource::Other) => self.state.path.clone(),
+            None => None,
+        };
+        let Some(source) = source.filter(|s| !s.is_empty()) else {
+            self.set_toast("No hay nada reproduciéndose que añadir".to_string());
+            cx.notify();
+            return;
+        };
+        let label = self.current_name();
+        let title = match &self.source {
+            Some(LoadedSource::Youtube(_)) | Some(LoadedSource::Torrent(_)) => {
+                self.media_label.clone().or(Some(label.clone()))
+            }
+            _ => Some(label.clone()),
+        };
+        self.playlist
+            .push(playlist::PlaylistEntry::new(source, title));
+        self.set_toast(format!("Añadido a la lista: {label}"));
+        self.activity(cx);
+        cx.notify();
     }
 
     /// Applies the aspect-ratio submenu entry at `index` and closes the
@@ -822,7 +1185,9 @@ impl PlayerView {
         cx.notify();
     }
 
-    /// Start playing the probed YouTube video at quality `index`.
+    /// Start playing the probed YouTube video at quality `index`. When
+    /// switching quality of the video currently playing, playback carries on
+    /// from the same position instead of restarting.
     pub(crate) fn choose_youtube_quality(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some((url, audio, label)) = self.youtube_probe.as_ref().and_then(|probe| {
             probe
@@ -832,6 +1197,25 @@ impl PlayerView {
         }) else {
             return;
         };
+        let key = match &self.source {
+            Some(LoadedSource::Youtube(src)) => positions::position_key(src),
+            _ => None,
+        };
+        // Same video already playing → remember the position and seek back
+        // to it after the reload (no resume prompt).
+        let same_video = key.is_some() && self.playback_key == key;
+        let current_pos = if same_video {
+            self.state.time_pos.filter(|p| *p > 0.5)
+        } else {
+            None
+        };
+        if !same_video {
+            self.remember_position();
+            self.positions.save();
+        }
+        self.playback_key = key;
+        self.pending_resume = current_pos;
+        self.last_saved_pos = current_pos.unwrap_or(0.0);
         self.youtube_quality_choice = index;
         self.submenu_selected = index;
         self.pending_audio = audio;
@@ -841,6 +1225,105 @@ impl PlayerView {
         self.set_toast(format!("Calidad: {label}"));
         self.activity(cx);
         cx.notify();
+    }
+
+    // -- resume dialog -------------------------------------------------------
+
+    fn handle_resume_keystroke(&mut self, ev: &KeystrokeEvent, cx: &mut Context<Self>) -> bool {
+        match ev.keystroke.key.as_str() {
+            "up" | "down" => {
+                self.resume_selected = usize::from(self.resume_selected == 0);
+                cx.notify();
+                true
+            }
+            "enter" => {
+                let choice = self.resume_selected;
+                self.choose_resume(choice, cx);
+                true
+            }
+            "escape" => {
+                // Esc = start over.
+                self.choose_resume(1, cx);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Apply the resume dialog choice: 0 = continue from the saved position,
+    /// 1 = start over.
+    pub(crate) fn choose_resume(&mut self, option: usize, cx: &mut Context<Self>) {
+        let pos = self.resume_position.take();
+        self.overlay = None;
+        self.player.play();
+        if option == 0 {
+            if let Some(p) = pos {
+                self.player.seek_absolute(p);
+                self.last_saved_pos = p;
+                self.set_toast(format!("Continuando desde {}", crate::controls::fmt_time(p)));
+            }
+        } else {
+            self.last_saved_pos = 0.0;
+            if let Some(key) = self.playback_key.clone() {
+                self.positions.remove(&key);
+                self.positions.save();
+            }
+            self.set_toast("Iniciando desde el principio".to_string());
+        }
+        self.activity(cx);
+        cx.notify();
+    }
+
+    // -- shortcut capture ----------------------------------------------------
+
+    fn handle_capture_keystroke(&mut self, ev: &KeystrokeEvent, cx: &mut Context<Self>) -> bool {
+        let ks = &ev.keystroke;
+        if ks.key == "escape" && !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.shift {
+            // Cancel: back to the shortcuts submenu.
+            self.capture_shortcut = None;
+            self.overlay = Some(Overlay::Menu);
+            self.submenu = Some(Submenu::Shortcuts);
+            cx.notify();
+            return true;
+        }
+        if ks.is_modifier_key() || ks.key.is_empty() {
+            // Wait for a real key.
+            return true;
+        }
+        let Some(index) = self.capture_shortcut.take() else {
+            return true;
+        };
+        let new_key = shortcuts::keystroke_to_string(ks);
+        if shortcuts::pretty_key(&new_key).is_empty() || index >= shortcuts::SHORTCUTS.len() {
+            return true;
+        }
+        // Keep bindings unique: swap with whichever action already uses it.
+        let old = self.shortcut_keys.get(index).cloned().unwrap_or_default();
+        if let Some(other) = self.shortcut_keys.iter().position(|k| *k == new_key) {
+            if other != index && other < self.shortcut_keys.len() {
+                self.shortcut_keys[other] = old;
+            }
+        }
+        if index < self.shortcut_keys.len() {
+            self.shortcut_keys[index] = new_key.clone();
+        }
+        if let Err(e) = shortcuts::save_keys(&self.shortcut_keys) {
+            log::warn!("no se guardaron los atajos: {e:#}");
+        }
+        shortcuts::apply(cx, &self.shortcut_keys);
+        // If an action that this keystroke now triggers had another binding,
+        // the swap above already moved it; show the updated list.
+        let label = shortcuts::SHORTCUTS[index].label;
+        self.set_toast(format!(
+            "Atajo de «{label}»: {}",
+            shortcuts::pretty_key(&new_key)
+        ));
+        self.overlay = Some(Overlay::Menu);
+        self.submenu = Some(Submenu::Shortcuts);
+        self.submenu_selected = index;
+        self.activity(cx);
+        cx.notify();
+        true
     }
 
     /// Label of the currently chosen aspect ratio (shown in stats).
@@ -1001,7 +1484,7 @@ impl PlayerView {
                 true
             }
             "right" => {
-                if matches!(self.menu_selected, 4 | 5) {
+                if matches!(self.menu_selected, 2..=8) {
                     let index = self.menu_selected;
                     self.activate_menu_item(index, cx);
                     true
@@ -1050,12 +1533,8 @@ impl PlayerView {
                 self.close_overlay(cx);
                 self.open_url_dialog(cx);
             }
-            2 => self.paste_from_clipboard(cx),
-            3 => {
-                self.submenu = None;
-                self.overlay = Some(Overlay::Tracks);
-                cx.notify();
-            }
+            2 => self.open_submenu(Submenu::AudioTracks, cx),
+            3 => self.open_submenu(Submenu::Subtitles, cx),
             4 => self.open_submenu(Submenu::Aspect, cx),
             5 => {
                 if self.youtube_probe.is_some() {
@@ -1069,28 +1548,24 @@ impl PlayerView {
                     cx.notify();
                 }
             }
-            6 => {
+            6 => self.open_submenu(Submenu::Playlist, cx),
+            7 => self.open_submenu(Submenu::Zoom, cx),
+            8 => self.open_submenu(Submenu::Shortcuts, cx),
+            9 => {
                 self.close_overlay(cx);
                 self.download_current(cx);
             }
-            7 => {
-                self.close_overlay(cx);
-                self.player.zoom_delta(0.1);
-                self.activity(cx);
-                cx.notify();
-            }
-            8 => {
-                self.close_overlay(cx);
-                self.player.zoom_delta(-0.1);
-                self.activity(cx);
-                cx.notify();
-            }
-            9 => {
+            10 => {
                 self.submenu = None;
                 self.overlay = Some(Overlay::Stats);
                 cx.notify();
             }
-            10 => {
+            11 => {
+                self.submenu = None;
+                self.overlay = Some(Overlay::About);
+                cx.notify();
+            }
+            12 => {
                 self.submenu = None;
                 self.overlay = Some(Overlay::Help);
                 cx.notify();
@@ -1174,13 +1649,26 @@ impl Render for PlayerView {
             // TypeId — a `&FileDropEvent` listener would never match and be
             // silently skipped.
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _w, cx| {
-                log::info!("external drop: {} path(s)", paths.paths().len());
-                match paths.paths().first() {
-                    Some(path) => {
-                        let source = path.to_string_lossy().into_owned();
-                        this.begin_load(&source);
-                    }
-                    None => this.set_toast("El archivo arrastrado no es una ruta local".to_string()),
+                let sources: Vec<String> = paths
+                    .paths()
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect();
+                log::info!("external drop: {} path(s)", sources.len());
+                if sources.len() > 1 {
+                    // Several files dropped: replace the playlist with them
+                    // and start with the first.
+                    this.playlist = sources
+                        .iter()
+                        .map(|s| playlist::PlaylistEntry::new(s.clone(), None))
+                        .collect();
+                    this.playlist_index = Some(0);
+                    let first = this.playlist[0].source.clone();
+                    this.begin_load_internal(&first, false);
+                } else if let Some(first) = sources.first() {
+                    this.begin_load(first);
+                } else {
+                    this.set_toast("El archivo arrastrado no es una ruta local".to_string());
                 }
                 this.activity(cx);
                 cx.notify();
@@ -1225,12 +1713,30 @@ impl PlayerView {
     /// The video surface: the latest decoded frame, letterboxed to fit.
     /// Double-clicking it toggles fullscreen.
     fn render_video(&self, cx: &mut Context<Self>) -> AnyElement {
-        let video = match &self.frame {
-            Some(image) => img(image.clone())
-                .object_fit(ObjectFit::Contain)
+        // While PiP is active the big player is hidden: the video only shows
+        // in the small always-on-top window.
+        let pip_active = self.pip.is_some() || self.pip_pending;
+        let video = if pip_active {
+            div()
                 .size_full()
-                .into_any_element(),
-            None => div().size_full().bg(black()).into_any_element(),
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(white().opacity(0.55))
+                        .child("Vídeo en la ventana PiP · doble clic o clic derecho allí para volver"),
+                )
+                .into_any_element()
+        } else {
+            match &self.frame {
+                Some(image) => img(image.clone())
+                    .object_fit(ObjectFit::Contain)
+                    .size_full()
+                    .into_any_element(),
+                None => div().size_full().bg(black()).into_any_element(),
+            }
         };
         div()
             .size_full()
@@ -1380,7 +1886,7 @@ impl PlayerView {
                 .unbounded_send(UiEvent::Toast("Nada que capturar todavía".into()));
             return;
         };
-        let dir = crate::snapshot::snapshot_dir();
+        let dir = crate::paths::downloads_dir();
         let ui_tx = self.ui_tx.clone();
         std::thread::Builder::new()
             .name("snapshot".into())

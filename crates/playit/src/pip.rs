@@ -1,7 +1,8 @@
 //! Picture-in-picture mini window.
 //!
-//! While PiP is active the video is shown in a small always-on-top window
-//! and the engine renders at that window's resolution:
+//! While PiP is active the video is shown only in a small always-on-top
+//! window (the big player is hidden behind a placeholder) and the engine
+//! renders at the PiP window's resolution:
 //!
 //! * **Wayland**: a `wlr-layer-shell` surface anchored to the bottom-right
 //!   corner on the overlay layer (supported by KWin, Sway, Hyprland, …).
@@ -172,7 +173,7 @@ pub(crate) fn pip_window_options(
 
     let kind = if use_layer_shell {
         WindowKind::LayerShell(gpui::layer_shell::LayerShellOptions {
-            namespace: "playnow-pip".to_string(),
+            namespace: "playit-pip".to_string(),
             layer: gpui::layer_shell::Layer::Overlay,
             anchor: gpui::layer_shell::Anchor::BOTTOM | gpui::layer_shell::Anchor::RIGHT,
             margin: Some((px(0.0), px(16.0), px(16.0), px(0.0))),

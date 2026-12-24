@@ -3,7 +3,7 @@ name = "mpv-engine"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
-description = "Safe Rust wrapper around libmpv's client and (software) render APIs, used by the PlayNow media player."
+description = "Safe Rust wrapper around libmpv's client and (software) render APIs, used by the PlayIt media player."
 
 [dependencies]
 libc.workspace = true

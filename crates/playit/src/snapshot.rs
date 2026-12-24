@@ -8,18 +8,6 @@ use mpv_engine::VideoFrame;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Directory snapshots are written to: `~/Pictures/PlayNow`, falling back to
-/// the current directory when the home directory can't be resolved.
-pub(crate) fn snapshot_dir() -> PathBuf {
-    let dir = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
-        .join("Pictures")
-        .join("PlayNow");
-    let _ = std::fs::create_dir_all(&dir);
-    dir
-}
-
 /// Write `frame` as a timestamped PNG inside `dir`, returning its path.
 pub(crate) fn write(dir: &PathBuf, frame: &VideoFrame) -> Result<PathBuf> {
     // BGRA -> RGBA (swap the first and third byte of every pixel).
@@ -31,7 +19,7 @@ pub(crate) fn write(dir: &PathBuf, frame: &VideoFrame) -> Result<PathBuf> {
         rgba.push(px[3]); // A
     }
 
-    let path = dir.join(format!("playnow-{}.png", timestamp()));
+    let path = dir.join(format!("playit-{}.png", timestamp()));
     image::save_buffer_with_format(
         &path,
         &rgba,

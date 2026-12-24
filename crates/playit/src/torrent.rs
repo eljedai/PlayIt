@@ -52,7 +52,7 @@ fn manager() -> Arc<Manager> {
 }
 
 fn download_dir() -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join("playnow-torrents");
+    let dir = std::env::temp_dir().join("playit-torrents");
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
@@ -152,7 +152,7 @@ pub(crate) fn download(source: &str, ui_tx: UnboundedSender<UiEvent>) {
         let result = download_torrent(
             &mgr.session,
             &source,
-            &crate::download::downloads_dir(),
+            &crate::paths::downloads_dir(),
             None,
             ui_tx.clone(),
         )
@@ -478,7 +478,7 @@ mod tests {
             .build()
             .unwrap();
         rt.block_on(async move {
-            let dir = std::env::temp_dir().join(format!("playnow-e2e-{}", std::process::id()));
+            let dir = std::env::temp_dir().join(format!("playit-e2e-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
 
@@ -556,7 +556,7 @@ mod tests {
             .unwrap();
         rt.block_on(async {
             let base = std::env::temp_dir().join(format!(
-                "playnow-dl-torrent-{}",
+                "playit-dl-torrent-{}",
                 std::process::id()
             ));
             let _ = std::fs::remove_dir_all(&base);

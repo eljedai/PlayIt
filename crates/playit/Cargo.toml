@@ -1,12 +1,12 @@
 [package]
-name = "playnow"
-version = "0.1.0"
+name = "playit"
+version = "1.0.0"
 edition.workspace = true
 license.workspace = true
-description = "PlayNow — a GPUI media player for Linux powered by libmpv."
+description = "PlayIt — a GPUI media player for Linux powered by libmpv."
 
 [[bin]]
-name = "playnow"
+name = "playit"
 path = "src/main.rs"
 
 [dependencies]

@@ -7,10 +7,13 @@ use gpui::*;
 use mpv_engine::{Track, TrackKind};
 
 use crate::app::{MENU_ITEMS, Overlay, PlayerView, Submenu};
+use crate::controls::fmt_time;
+use crate::shortcuts;
 
-const SUBMENU_W: f32 = 300.0;
-const SUBMENU_ROW_H: f32 = 32.0;
-const SUBMENU_HEADER_H: f32 = 30.0;
+const SUBMENU_W: f32 = 320.0;
+const SUBMENU_ROW_H: f32 = 28.0;
+/// Vertical gap between rows (matches `.gap_1()` below).
+const ROW_GAP: f32 = 4.0;
 
 impl PlayerView {
     pub(crate) fn render_overlay(
@@ -26,6 +29,9 @@ impl PlayerView {
             Some(Overlay::Menu) => self.render_menu(window, cx),
             Some(Overlay::Submenu(kind)) => self.render_quick_submenu(kind, cx),
             Some(Overlay::QualityPicker) => self.render_quality_picker(cx),
+            Some(Overlay::Resume) => self.render_resume(cx),
+            Some(Overlay::About) => self.render_about(),
+            Some(Overlay::CaptureShortcut) => self.render_capture_shortcut(),
             None => div().into_any_element(),
         }
     }
@@ -157,12 +163,66 @@ impl PlayerView {
             .collect()
     }
 
+    /// Panel size for a submenu: shortcuts use a two-column panel so the
+    /// whole list fits on screen.
+    fn submenu_metrics(&self, kind: Submenu) -> (f32, f32) {
+        let rows = self.submenu_rows(kind).len();
+        let (width, per_col) = if kind == Submenu::Shortcuts {
+            (660.0, rows.div_ceil(2))
+        } else {
+            (SUBMENU_W, rows)
+        };
+        let body = per_col as f32 * SUBMENU_ROW_H
+            + per_col.saturating_sub(1) as f32 * ROW_GAP;
+        // padding 12 + header 24 + panel gap 4 + body + safety margin.
+        (width, 12.0 + 24.0 + ROW_GAP + body + 8.0)
+    }
+
     /// A submenu panel: header + rows, styled like the context menu.
     fn submenu_panel(&self, kind: Submenu, cx: &mut Context<Self>) -> AnyElement {
         let rows = self.submenu_rows_for(kind, cx);
+        let width = if kind == Submenu::Shortcuts {
+            660.0
+        } else {
+            SUBMENU_W
+        };
+        let body: AnyElement = if kind == Submenu::Shortcuts {
+            let half = rows.len().div_ceil(2);
+            let mut iter = rows.into_iter();
+            let left: Vec<AnyElement> = iter.by_ref().take(half).collect();
+            let right: Vec<AnyElement> = iter.collect();
+            div()
+                .flex()
+                .gap_4()
+                .items_start()
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .children(left),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .children(right),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .children(rows)
+                .into_any_element()
+        };
         div()
             .id(format!("submenu-panel-{kind:?}"))
-            .w(px(SUBMENU_W))
+            .w(px(width))
             .flex()
             .flex_col()
             .gap_1()
@@ -176,7 +236,7 @@ impl PlayerView {
             .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
             .child(
                 div()
-                    .h(px(SUBMENU_HEADER_H - 6.0))
+                    .h(px(24.0))
                     .px_2()
                     .flex()
                     .items_center()
@@ -185,7 +245,7 @@ impl PlayerView {
                     .text_color(rgb(0x9ecbff))
                     .child(Self::submenu_title(kind)),
             )
-            .children(rows)
+            .child(body)
             .into_any_element()
     }
 
@@ -197,8 +257,10 @@ impl PlayerView {
     /// submenu next to the panel. Clicking the backdrop closes everything.
     fn render_menu(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         const MENU_W: f32 = 264.0;
-        const ROW_H: f32 = 34.0;
-        let menu_h = ROW_H * MENU_ITEMS.len() as f32 + 12.0;
+        let row_h: f32 = 30.0;
+        let menu_h = row_h * MENU_ITEMS.len() as f32
+            + (MENU_ITEMS.len().saturating_sub(1)) as f32 * ROW_GAP
+            + 12.0;
         let win_w = f32::from(window.bounds().size.width);
         let win_h = f32::from(window.bounds().size.height);
 
@@ -213,11 +275,11 @@ impl PlayerView {
         let mut rows: Vec<AnyElement> = Vec::with_capacity(MENU_ITEMS.len());
         for (i, (icon, label)) in MENU_ITEMS.iter().enumerate() {
             let selected = i == self.menu_selected;
-            let has_submenu = matches!(i, 4 | 5);
+            let has_submenu = matches!(i, 2..=8);
             rows.push(
                 div()
                     .id(format!("menu-item-{i}"))
-                    .h(px(ROW_H))
+                    .h(px(row_h))
                     .px_3()
                     .flex()
                     .items_center()
@@ -267,15 +329,14 @@ impl PlayerView {
         // Flyout submenu: right of the menu when it fits, else to the left,
         // aligned with the parent entry that owns it.
         let flyout = self.submenu.map(|kind| {
-            let row_count = self.submenu_rows(kind).len();
-            let sub_h = SUBMENU_HEADER_H + row_count as f32 * SUBMENU_ROW_H + 20.0;
+            let (sub_w, sub_h) = self.submenu_metrics(kind);
             let right_x = x + MENU_W + 4.0;
-            let sx = if right_x + SUBMENU_W <= win_w - 8.0 {
+            let sx = if right_x + sub_w <= win_w - 8.0 {
                 right_x
             } else {
-                (x - SUBMENU_W - 4.0).max(8.0)
+                (x - sub_w - 4.0).max(8.0)
             };
-            let anchor_y = y + 6.0 + self.menu_selected as f32 * ROW_H;
+            let anchor_y = y + 6.0 + self.menu_selected as f32 * (row_h + ROW_GAP);
             let sy = anchor_y.clamp(8.0, (win_h - sub_h - 8.0).max(8.0));
             div()
                 .absolute()
@@ -365,6 +426,137 @@ impl PlayerView {
                         .text_sm()
                         .text_color(rgb(0x9a9a9a))
                         .child("↑/↓ selecciona · Enter reproduce · Esc cancela"),
+                ),
+        )
+    }
+
+    /// "Continue from where you left / start over" dialog.
+    fn render_resume(&self, cx: &mut Context<Self>) -> AnyElement {
+        let pos = self.resume_position.unwrap_or(0.0);
+        let name = self.current_name();
+        let options = [
+            format!("▶  Continuar desde {}", fmt_time(pos)),
+            "↺  Iniciar de nuevo".to_string(),
+        ];
+        let rows: Vec<AnyElement> = options
+            .iter()
+            .enumerate()
+            .map(|(i, label)| {
+                let highlighted = i == self.resume_selected;
+                div()
+                    .id(format!("resume-{i}"))
+                    .h(px(SUBMENU_ROW_H))
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .when(highlighted, |d| d.bg(white().opacity(0.16)))
+                    .hover(|s| s.bg(white().opacity(0.10)))
+                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        cx.stop_propagation();
+                        this.choose_resume(i, cx);
+                    }))
+                    .on_mouse_move(cx.listener(move |this, _ev, _w, cx| {
+                        if this.resume_selected != i {
+                            this.resume_selected = i;
+                            cx.notify();
+                        }
+                    }))
+                    .child(div().flex_1().child(label.clone()))
+                    .into_any_element()
+            })
+            .collect();
+        overlay_shell(
+            "¿Continuar la reproducción?",
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .text_color(rgb(0xd0d0d0))
+                        .whitespace_normal()
+                        .child(format!("«{name}» se quedó en {}.", fmt_time(pos))),
+                )
+                .children(rows)
+                .child(
+                    div()
+                        .pt_2()
+                        .text_sm()
+                        .text_color(rgb(0x9a9a9a))
+                        .child("↑/↓ selecciona · Enter acepta · Esc = iniciar de nuevo"),
+                ),
+        )
+    }
+
+    /// Information about the application.
+    fn render_about(&self) -> AnyElement {
+        let version = env!("CARGO_PKG_VERSION");
+        let rows = [
+            ("Nombre", "PlayIt"),
+            ("Versión", version),
+            ("Desarrollado por", "El Jedai"),
+            ("Betatester", "Brau Tecno"),
+        ];
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .children(rows.into_iter().map(|(k, v)| {
+                div()
+                    .flex()
+                    .gap_3()
+                    .child(div().w(px(160.0)).text_color(rgb(0x9ecbff)).child(k))
+                    .child(div().flex_1().child(v.to_string()))
+                    .into_any_element()
+            }))
+            .child(
+                div()
+                    .pt_3()
+                    .text_sm()
+                    .text_color(rgb(0x9a9a9a))
+                    .child("Reproductor multimedia para Linux con GPUI + libmpv."),
+            );
+        overlay_shell("Información de PlayIt", body)
+    }
+
+    /// Prompt shown while waiting to capture a new shortcut combination.
+    fn render_capture_shortcut(&self) -> AnyElement {
+        let Some(index) = self.capture_shortcut else {
+            return div().into_any_element();
+        };
+        let count = shortcuts::SHORTCUTS.len();
+        let spec = &shortcuts::SHORTCUTS[index.min(count.saturating_sub(1))];
+        let current = self
+            .shortcut_keys
+            .get(index)
+            .map(|k| shortcuts::pretty_key(k))
+            .unwrap_or_default();
+        overlay_shell(
+            "Nuevo atajo",
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(div().child(format!("Acción: «{}»", spec.label)))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(0x9a9a9a))
+                        .child(format!("Atajo actual: {current}")),
+                )
+                .child(
+                    div()
+                        .text_color(rgb(0x9ecbff))
+                        .whitespace_normal()
+                        .child("Pulsa la nueva combinación de teclas…"),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(0x9a9a9a))
+                        .child("Esc cancela"),
                 ),
         )
     }
@@ -498,36 +690,27 @@ impl PlayerView {
     // -- Help ---------------------------------------------------------------
 
     fn render_help(&self, _cx: &mut Context<Self>) -> AnyElement {
-        const KEYS: [(&str, &str); 25] = [
-            ("Espacio", "Reproducir / pausar"),
-            ("← / →", "Retroceder / avanzar 10 s"),
-            ("↑ / ↓", "Volumen ±2%"),
-            ("Rueda", "Volumen ±2%"),
-            ("Ctrl+V", "Pegar y abrir (URL, magnet, ruta)"),
-            ("Clic derecho", "Menú contextual"),
-            ("Arrastrar", "Soltar un archivo para abrirlo"),
-            ("M", "Silenciar"),
-            ("F", "Pantalla completa"),
-            ("Doble clic", "Pantalla completa"),
-            ("S", "Captura (PNG)"),
-            ("T", "Seleccionar pistas"),
-            ("O", "Abrir archivo (explorador nativo)"),
-            ("U", "Abrir URL / YouTube / torrent"),
-            ("A", "Elegir relación de aspecto"),
-            ("D", "Descargar vídeo (YouTube / torrent)"),
-            ("+ / =", "Zoom +"),
-            ("-", "Zoom −"),
-            (", / .", "Frame atrás / adelante"),
-            ("[ / ]", "Velocidad − / +"),
-            ("Backspace", "Velocidad 1x"),
-            ("I", "Estadísticas"),
-            ("?", "Esta ayuda"),
-            ("Q", "Salir"),
-            ("Esc", "Cerrar overlay"),
-        ];
+        let mut entries: Vec<(String, String)> = shortcuts::SHORTCUTS
+            .iter()
+            .enumerate()
+            .map(|(i, spec)| {
+                let key = self
+                    .shortcut_keys
+                    .get(i)
+                    .map(|k| shortcuts::pretty_key(k))
+                    .unwrap_or_default();
+                (key, spec.label.to_string())
+            })
+            .collect();
+        entries.push(("Rueda".into(), "Volumen ±2%".into()));
+        entries.push((
+            "Arrastrar".into(),
+            "Abrir archivos soltados (varios = lista)".into(),
+        ));
+        entries.push(("Doble clic".into(), "Pantalla completa".into()));
+        entries.push(("Clic derecho".into(), "Menú contextual".into()));
 
-        // Two columns so the full table fits the panel height.
-        let column = |slice: &[(&str, &str)]| -> AnyElement {
+        let column = |slice: &[(String, String)]| -> AnyElement {
             div()
                 .flex_1()
                 .flex()
@@ -537,25 +720,25 @@ impl PlayerView {
                     div()
                         .flex()
                         .gap_3()
+                        .text_sm()
                         .child(
                             div()
-                                .w(px(100.0))
+                                .w(px(96.0))
                                 .flex_none()
                                 .text_color(rgb(0x9ecbff))
-                                .child(key.to_string()),
+                                .child(key.clone()),
                         )
-                        .child(div().flex_1().child(desc.to_string()))
+                        .child(div().flex_1().child(desc.clone()))
                         .into_any_element()
                 }))
                 .into_any_element()
         };
-        let half = KEYS.len().div_ceil(2);
+        let half = entries.len().div_ceil(2);
         let columns = div()
             .flex()
             .gap_6()
-            .child(column(&KEYS[..half]))
-            .child(column(&KEYS[half..]));
-
+            .child(column(&entries[..half]))
+            .child(column(&entries[half..]));
         overlay_shell_w("Ayuda — atajos de teclado", 900.0, columns)
     }
 

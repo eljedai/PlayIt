@@ -14,10 +14,10 @@ use crate::app::UiEvent;
 /// Extensions offered by the "media" filter (video, audio, subtitles,
 /// torrents). Kept in sync with the old in-app browser's list, plus
 /// `.torrent` because the app's `begin_load` understands it.
-const MEDIA_EXTS: [&str; 32] = [
+const MEDIA_EXTS: [&str; 34] = [
     "mp4", "mkv", "avi", "mov", "webm", "m4v", "mpg", "mpeg", "wmv", "flv", "ts", "m2ts", "3gp",
     "ogv", "mp3", "aac", "flac", "ogg", "oga", "opus", "m4a", "wav", "wma", "ape", "alac", "mka",
-    "srt", "ass", "ssa", "vtt", "sub", "torrent",
+    "srt", "ass", "ssa", "vtt", "sub", "torrent", "m3u", "m3u8",
 ];
 
 /// Outcome of trying one chooser backend.
@@ -31,8 +31,23 @@ enum Pick {
 }
 
 /// Opens the native file chooser on a helper thread. `start` is the suggested
-/// initial directory (usually the folder of the current media).
+/// initial directory (usually the folder of the current media). The picked
+/// path arrives as [`UiEvent::FilePicked`].
 pub fn open(ui_tx: UnboundedSender<UiEvent>, start: Option<&Path>) {
+    open_with(ui_tx, start, UiEvent::FilePicked);
+}
+
+/// Like [`open`], but the picked path arrives as
+/// [`UiEvent::PlaylistFilePicked`] (add to playlist instead of playing).
+pub fn open_for_playlist(ui_tx: UnboundedSender<UiEvent>, start: Option<&Path>) {
+    open_with(ui_tx, start, UiEvent::PlaylistFilePicked);
+}
+
+fn open_with(
+    ui_tx: UnboundedSender<UiEvent>,
+    start: Option<&Path>,
+    event: fn(String) -> UiEvent,
+) {
     // Own the path before crossing the thread boundary.
     let start = start.map(Path::to_path_buf);
     std::thread::Builder::new()
@@ -46,7 +61,7 @@ pub fn open(ui_tx: UnboundedSender<UiEvent>, start: Option<&Path>) {
             }));
             match portal {
                 Ok(Ok(Some(path))) => {
-                    let _ = ui_tx.unbounded_send(UiEvent::FilePicked(path));
+                    let _ = ui_tx.unbounded_send(event(path));
                     return;
                 }
                 // Cancelled (or the portal interaction ended oddly): respect
@@ -59,7 +74,7 @@ pub fn open(ui_tx: UnboundedSender<UiEvent>, start: Option<&Path>) {
             // 2) kdialog, 3) zenity — synchronous subprocesses.
             match fallback_pick(start.as_deref()) {
                 Pick::Picked(path) => {
-                    let _ = ui_tx.unbounded_send(UiEvent::FilePicked(path));
+                    let _ = ui_tx.unbounded_send(event(path));
                 }
                 Pick::Cancelled => {}
                 Pick::Unavailable => {

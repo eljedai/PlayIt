@@ -1,4 +1,4 @@
-//! PlayNow — a GPUI media player for Linux powered by libmpv.
+//! PlayIt — a GPUI media player for Linux powered by libmpv.
 //!
 //! Entry point: wires the mpv engine to a GPUI window, registers the global
 //! keymap and opens the player window. All UI lives in [`app::PlayerView`].
@@ -10,7 +10,11 @@ mod download;
 mod headless_ui;
 mod native_dialog;
 mod overlays;
+mod paths;
 mod pip;
+mod playlist;
+mod positions;
+mod shortcuts;
 mod snapshot;
 mod torrent;
 mod youtube;
@@ -97,47 +101,21 @@ fn main() {
                 .expect("failed to spawn ui-tick thread");
         }
 
-        // Global keymap. Modals (URL input, track list, context menu) capture
-        // keys first via a keystroke interceptor, so these only fire when no
-        // modal is open.
-        cx.bind_keys([
-            KeyBinding::new("space", TogglePlay, None),
-            KeyBinding::new("left", SeekBackward, None),
-            KeyBinding::new("right", SeekForward, None),
-            KeyBinding::new("up", VolumeUp, None),
-            KeyBinding::new("down", VolumeDown, None),
-            KeyBinding::new("m", ToggleMute, None),
-            KeyBinding::new("f", ToggleFullscreen, None),
-            KeyBinding::new("s", Snapshot, None),
-            KeyBinding::new("t", ShowTracks, None),
-            KeyBinding::new("o", OpenFile, None),
-            KeyBinding::new("u", OpenUrl, None),
-            KeyBinding::new("a", ShowAspect, None),
-            KeyBinding::new("d", DownloadVideo, None),
-            KeyBinding::new("+", ZoomIn, None),
-            KeyBinding::new("=", ZoomIn, None),
-            KeyBinding::new("-", ZoomOut, None),
-            KeyBinding::new(",", FrameBack, None),
-            KeyBinding::new(".", FrameForward, None),
-            KeyBinding::new("[", SpeedDown, None),
-            KeyBinding::new("]", SpeedUp, None),
-            KeyBinding::new("backspace", ResetSpeed, None),
-            KeyBinding::new("i", ToggleStats, None),
-            KeyBinding::new("?", ShowHelp, None),
-            KeyBinding::new("ctrl-v", Paste, None),
-            KeyBinding::new("shift+f10", ShowMenu, None),
-            KeyBinding::new("q", Quit, None),
-            KeyBinding::new("escape", CloseOverlay, None),
-        ]);
+        // Global keymap. Defaults live in `shortcuts` and can be changed from
+        // the shortcuts submenu (persisted in ~/.config/playit/shortcuts.json).
+        // Modals capture keys first via a keystroke interceptor, so bindings
+        // only fire when no modal is open.
+        shortcuts::apply(cx, &shortcuts::load_keys());
 
         let bounds = Bounds::centered(None, size(px(1280.0), px(720.0)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("PlayNow".into()),
+                    title: Some("PlayIt".into()),
                     ..Default::default()
                 }),
+                app_id: Some("playit".into()),
                 ..Default::default()
             },
             {

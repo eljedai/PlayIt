@@ -1,7 +1,7 @@
 //! # mpv-engine
 //!
 //! A small, safe Rust wrapper around [libmpv]'s client API and software
-//! render API, built for the PlayNow media player but usable on its own.
+//! render API, built for the PlayIt media player but usable on its own.
 //!
 //! [libmpv]: https://mpv.io
 //!

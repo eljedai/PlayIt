@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/mpv-engine", "crates/playnow"]
+members = ["crates/mpv-engine", "crates/playit"]
 
 [workspace.package]
 edition = "2024"
