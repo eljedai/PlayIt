@@ -10,7 +10,7 @@ use gpui::prelude::*;
 use gpui::*;
 use mpv_engine::{Event, Player, State, TrackKind, VideoFrame};
 
-use crate::{torrent, youtube};
+use crate::{pip, torrent, youtube};
 
 /// Events delivered to the UI thread. The engine forwards [`Event`]s through
 /// the same channel as a low-frequency tick (for control auto-hide / toast
@@ -21,11 +21,11 @@ pub(crate) enum UiEvent {
     Toast(String),
     /// A path chosen by the native file chooser (portal/kdialog/zenity).
     FilePicked(String),
-    /// A YouTube URL was resolved on the helper thread: (load generation,
-    /// stream). The generation guards against stale results — if the user
-    /// started another load while the resolve was in flight, the UI thread
+    /// A YouTube URL was probed on the helper thread: (load generation,
+    /// result). The generation guards against stale results — if the user
+    /// started another load while the probe was in flight, the UI thread
     /// ignores the event.
-    YoutubeResolved(u64, youtube::YoutubeStream),
+    YoutubeProbed(u64, Result<youtube::YoutubeProbe, String>),
     /// Download progress label shown in the corner status pill.
     DownloadProgress(String),
     /// A download finished: `Ok(path)` on success, `Err(message)` otherwise.
@@ -49,20 +49,33 @@ pub(crate) enum Overlay {
     Help,
     Stats,
     Url,
-    /// Context menu (right-click, menu button, Shift+F10).
+    /// Context menu (right-click, menu button, Shift+F10). May show a flyout
+    /// submenu next to it ([`PlayerView::submenu`]).
     Menu,
-    /// Submenu to choose the display aspect ratio.
+    /// Standalone list popup anchored above the quick-access icons.
+    Submenu(Submenu),
+    /// YouTube quality chooser shown when a YouTube URL is detected.
+    QualityPicker,
+}
+
+/// Lists that can be shown as a flyout submenu or a quick popup.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Submenu {
     Aspect,
+    Quality,
+    AudioTracks,
+    Subtitles,
 }
 
 /// Entries of the context menu: (icon, label). Order matters — the keyboard
 /// handler and [`PlayerView::activate_menu_item`] switch on these indices.
-pub(crate) const MENU_ITEMS: [(&str, &str); 11] = [
+pub(crate) const MENU_ITEMS: [(&str, &str); 12] = [
     ("📁", "Abrir archivo…"),
     ("🔗", "Abrir URL / torrent…"),
     ("📋", "Pegar y abrir"),
     ("🎧", "Pistas y subtítulos"),
     ("📐", "Relación de aspecto"),
+    ("🎞", "Calidad de YouTube"),
     ("⬇", "Descargar vídeo"),
     ("🔍", "Acercar (zoom +)"),
     ("🔎", "Alejar (zoom −)"),
@@ -108,8 +121,16 @@ pub(crate) struct PlayerView {
     /// Selected entry of [`ASPECT_ITEMS`]; 0 = auto (the media's own ratio).
     /// Reset on every new load.
     pub(crate) aspect_choice: usize,
-    /// Keyboard-highlighted row while the aspect submenu is open.
-    pub(crate) aspect_selected: usize,
+    /// Flyout submenu currently open next to the context menu.
+    pub(crate) submenu: Option<Submenu>,
+    /// Keyboard-highlighted row in the open submenu (also drives the YouTube
+    /// quality chooser).
+    pub(crate) submenu_selected: usize,
+    /// Latest YouTube probe (title, best audio URL, every selectable video
+    /// quality) for the loaded video.
+    pub(crate) youtube_probe: Option<youtube::YoutubeProbe>,
+    /// Selected quality index inside [`Self::youtube_probe`].
+    pub(crate) youtube_quality_choice: usize,
     /// Last render size (physical pixels) sent to the engine; the video is
     /// rendered at window resolution instead of native resolution.
     render_size: (u32, u32),
@@ -130,13 +151,17 @@ pub(crate) struct PlayerView {
     load_gen: u64,
     /// Display-name override for the current media (YouTube title), shown
     /// by [`PlayerView::current_name`] instead of the URL basename.
-    media_label: Option<String>,
+    pub(crate) media_label: Option<String>,
     /// Where the currently loaded media came from (enables Download).
     pub(crate) source: Option<LoadedSource>,
     /// True while a background download is running.
     pub(crate) downloading: bool,
     /// Label of the running download (shown in the corner status pill).
     pub(crate) download_status: Option<String>,
+    /// Active picture-in-picture window, if any.
+    pub(crate) pip: Option<pip::PiPState>,
+    /// True while the PiP window is being created.
+    pub(crate) pip_pending: bool,
 }
 
 impl PlayerView {
@@ -163,7 +188,10 @@ impl PlayerView {
             url_buffer: String::new(),
             last_title: String::new(),
             aspect_choice: 0,
-            aspect_selected: 0,
+            submenu: None,
+            submenu_selected: 0,
+            youtube_probe: None,
+            youtube_quality_choice: 0,
             render_size: (0, 0),
             seeking: false,
             volume_dragging: false,
@@ -175,6 +203,8 @@ impl PlayerView {
             source: None,
             downloading: false,
             download_status: None,
+            pip: None,
+            pip_pending: false,
         };
 
         // Drive the UI from the engine/helper channel. The future is polled on
@@ -206,7 +236,8 @@ impl PlayerView {
                     true
                 }
                 Some(Overlay::Menu) => view.handle_menu_keystroke(ev, cx),
-                Some(Overlay::Aspect) => view.handle_aspect_keystroke(ev, cx),
+                Some(Overlay::Submenu(kind)) => view.handle_quick_submenu_keystroke(kind, ev, cx),
+                Some(Overlay::QualityPicker) => view.handle_quality_picker_keystroke(ev, cx),
                 _ => false,
             });
             if handled {
@@ -229,6 +260,10 @@ impl PlayerView {
     /// (only when it changed). mpv scales into that box, so a 4K source in a
     /// 720p window costs ~9x less work than materializing native 4K frames.
     fn sync_render_size(&mut self, window: &Window) {
+        // While PiP is active, the PiP view owns the render size.
+        if self.pip.is_some() || self.pip_pending {
+            return;
+        }
         let scale = window.scale_factor().max(0.01);
         let viewport = window.viewport_size();
         let w = (f32::from(viewport.width) * scale).round().max(1.0) as u32;
@@ -254,16 +289,33 @@ impl PlayerView {
                 self.begin_load(&path);
                 cx.notify();
             }
-            UiEvent::YoutubeResolved(generation, stream) => {
-                // A newer load may have started while we were resolving;
+            UiEvent::YoutubeProbed(generation, result) => {
+                // A newer load may have started while we were probing;
                 // dropping the stale result avoids hijacking it.
                 if generation != self.load_gen {
                     return;
                 }
-                self.media_label = stream.title;
-                self.pending_audio = stream.audio_url;
-                self.player.load(&stream.playback_url);
-                cx.notify();
+                match result {
+                    Ok(probe) => {
+                        log::info!(
+                            "YouTube: {} calidad(es) para {:?}",
+                            probe.qualities.len(),
+                            probe.title
+                        );
+                        self.media_label = probe.title.clone();
+                        self.youtube_quality_choice = 0;
+                        self.submenu_selected = 0;
+                        self.youtube_probe = Some(probe);
+                        self.overlay = Some(Overlay::QualityPicker);
+                        self.activity(cx);
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        log::warn!("YouTube: {err}");
+                        self.set_toast(format!("YouTube: {err}"));
+                        cx.notify();
+                    }
+                }
             }
             UiEvent::DownloadProgress(msg) => {
                 self.download_status = Some(msg);
@@ -291,7 +343,13 @@ impl PlayerView {
         match ev {
             Event::Frame(frame) => {
                 if let Some(img) = frame_to_render_image(&frame) {
-                    self.frame = Some(img);
+                    self.frame = Some(img.clone());
+                    if let Some(pip) = &self.pip {
+                        pip.view.update(cx, |view, cx| {
+                            view.set_frame(Some(img));
+                            cx.notify();
+                        });
+                    }
                 }
                 cx.notify();
             }
@@ -404,21 +462,31 @@ impl PlayerView {
     }
 
     /// Start loading a source: a local file, a YouTube URL, a magnet link or a
-    /// .torrent path. YouTube/torrent resolution happens on a helper thread.
+    /// .torrent path. YouTube probing/torrent resolution happens on a helper
+    /// thread.
     pub(crate) fn begin_load(&mut self, source: &str) {
         let source = source.trim();
         if source.is_empty() {
             return;
         }
 
-        // Any new load invalidates pending async results (YouTube resolves,
-        // torrent metadata) and the state derived from the previous media.
+        // Any new load invalidates pending async results (YouTube probes,
+        // torrent metadata), the state derived from the previous media and
+        // any open menu / chooser of the previous source.
         self.load_gen += 1;
         self.pending_audio = None;
         self.media_label = None;
+        self.youtube_probe = None;
+        self.youtube_quality_choice = 0;
+        self.submenu = None;
+        if matches!(
+            self.overlay,
+            Some(Overlay::Menu) | Some(Overlay::Submenu(_)) | Some(Overlay::QualityPicker)
+        ) {
+            self.overlay = None;
+        }
         // Aspect ratio starts at auto (the media's own ratio) for every load.
         self.aspect_choice = 0;
-        self.aspect_selected = 0;
         self.player.set_aspect(None);
 
         // Torrent: magnet link or a path to a .torrent file.
@@ -428,10 +496,11 @@ impl PlayerView {
             return;
         }
 
-        // YouTube: resolve video+audio stream URLs (innertube-rs) first.
+        // YouTube: probe the available qualities first; the quality chooser
+        // opens as soon as the probe answers.
         if youtube::is_youtube_url(source) {
             self.source = Some(LoadedSource::Youtube(source.to_string()));
-            self.load_youtube(source);
+            self.probe_youtube(source);
             return;
         }
 
@@ -471,22 +540,107 @@ impl PlayerView {
         cx.notify();
     }
 
-    fn load_youtube(&mut self, url: &str) {
+    /// Toggle the picture-in-picture mini window. While it is open the video
+    /// is rendered at the PiP window's resolution and shown there; clicking
+    /// the icon again (or double/right clicking the PiP window) closes it.
+    pub(crate) fn toggle_pip(&mut self, cx: &mut Context<Self>) {
+        if let Some(pip) = self.pip.take() {
+            let _ = pip
+                .handle
+                .update(cx, |_, window, _| window.remove_window());
+            self.render_size = (0, 0);
+            self.activity(cx);
+            cx.notify();
+            return;
+        }
+        if self.pip_pending {
+            return;
+        }
+        if self.frame.is_none() {
+            self.set_toast("Nada que mostrar en PiP todavía".to_string());
+            cx.notify();
+            return;
+        }
+        self.pip_pending = true;
+        let player = self.player.clone();
+        let frame = self.frame.clone();
+        let weak = cx.weak_entity();
+        let pip_view = cx.new(|_| pip::PipView::new(player, frame, weak));
+        let pip_size = pip::pip_size(&self.state);
+        let display_bounds = cx.primary_display().map(|d| d.bounds());
+        let use_layer_shell = pip::wayland_session();
+        let ui_tx = self.ui_tx.clone();
+        let view_for_window = pip_view.clone();
+        let layer_options = pip::pip_window_options(true, pip_size, display_bounds);
+        let popup_options = pip::pip_window_options(false, pip_size, display_bounds);
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let build_view = view_for_window.clone();
+            let task = cx.update(|cx| {
+                cx.open_window(layer_options, move |_window, _cx| build_view.clone())
+            });
+            let mut result = task.await;
+            if result.is_err() && use_layer_shell {
+                // No layer-shell support: fall back to a popup window.
+                let build_view = view_for_window.clone();
+                let task = cx.update(|cx| {
+                    cx.open_window(popup_options, move |_window, _cx| build_view.clone())
+                });
+                result = task.await;
+            }
+            match result {
+                Ok(handle) => {
+                    let _ = this.update(cx, |view, cx| {
+                        view.pip_pending = false;
+                        view.pip = Some(pip::PiPState {
+                            view: pip_view,
+                            handle,
+                        });
+                        view.render_size = (0, 0);
+                        view.activity(cx);
+                        cx.notify();
+                    });
+                }
+                Err(e) => {
+                    log::warn!("no se pudo abrir PiP: {e:#}");
+                    let _ = ui_tx.unbounded_send(UiEvent::Toast(format!(
+                        "No se pudo abrir PiP: {e}"
+                    )));
+                    let _ = this.update(cx, |view, cx| {
+                        view.pip_pending = false;
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Called when the PiP window closes itself (double/right click).
+    pub(crate) fn pip_closed(&mut self, cx: &mut Context<Self>) {
+        self.pip = None;
+        self.pip_pending = false;
+        // Force the main window to resend its render size on the next frame.
+        self.render_size = (0, 0);
+        self.activity(cx);
+        cx.notify();
+    }
+
+    /// Probe a YouTube URL (qualities + metadata) on a helper thread; the
+    /// result arrives as [`UiEvent::YoutubeProbed`] and opens the chooser.
+    fn probe_youtube(&mut self, url: &str) {
         let ui_tx = self.ui_tx.clone();
         let url = url.to_string();
         let generation = self.load_gen;
-        self.set_toast("Resolviendo YouTube…".to_string());
-        std::thread::Builder::new()
-            .name("youtube".into())
-            .spawn(move || match youtube::resolve(&url) {
-                Ok(stream) => {
-                    let _ = ui_tx.unbounded_send(UiEvent::YoutubeResolved(generation, stream));
-                }
-                Err(e) => {
-                    let _ = ui_tx.unbounded_send(UiEvent::Toast(format!("YouTube: {e}")));
-                }
-            })
-            .ok();
+        self.set_toast("Detectando vídeo de YouTube…".to_string());
+        let spawned = std::thread::Builder::new()
+            .name("youtube-probe".into())
+            .spawn(move || {
+                let result = youtube::probe(&url).map_err(|e| format!("{e:#}"));
+                let _ = ui_tx.unbounded_send(UiEvent::YoutubeProbed(generation, result));
+            });
+        if spawned.is_err() {
+            self.set_toast("No se pudo iniciar la detección de YouTube".to_string());
+        }
     }
 
     fn load_torrent(&mut self, source: &str) {
@@ -514,6 +668,7 @@ impl PlayerView {
 
     pub(crate) fn close_overlay(&mut self, cx: &mut Context<Self>) {
         self.overlay = None;
+        self.submenu = None;
         cx.notify();
     }
 
@@ -522,12 +677,133 @@ impl PlayerView {
         cx.notify();
     }
 
-    /// Opens the aspect-ratio submenu with the current choice highlighted.
-    pub(crate) fn open_aspect_menu(&mut self, cx: &mut Context<Self>) {
-        self.aspect_selected = self.aspect_choice;
-        self.overlay = Some(Overlay::Aspect);
+    // -- submenus ------------------------------------------------------------
+
+    pub(crate) fn submenu_title(kind: Submenu) -> &'static str {
+        match kind {
+            Submenu::Aspect => "Relación de aspecto",
+            Submenu::Quality => "Calidad de YouTube",
+            Submenu::AudioTracks => "Pista de audio",
+            Submenu::Subtitles => "Subtítulos",
+        }
+    }
+
+    fn submenu_track_kind(kind: Submenu) -> Option<TrackKind> {
+        match kind {
+            Submenu::AudioTracks => Some(TrackKind::Audio),
+            Submenu::Subtitles => Some(TrackKind::Subtitle),
+            _ => None,
+        }
+    }
+
+    /// Rows of a submenu as `(label, is_current)`.
+    pub(crate) fn submenu_rows(&self, kind: Submenu) -> Vec<(String, bool)> {
+        match kind {
+            Submenu::Aspect => ASPECT_ITEMS
+                .iter()
+                .enumerate()
+                .map(|(i, (label, _))| (label.to_string(), i == self.aspect_choice))
+                .collect(),
+            Submenu::Quality => self
+                .youtube_probe
+                .as_ref()
+                .map(|p| {
+                    p.qualities
+                        .iter()
+                        .enumerate()
+                        .map(|(i, q)| (q.label.clone(), i == self.youtube_quality_choice))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            Submenu::AudioTracks | Submenu::Subtitles => {
+                let tk = Self::submenu_track_kind(kind).unwrap_or(TrackKind::Audio);
+                let selected = match tk {
+                    TrackKind::Audio => self.state.aid,
+                    TrackKind::Subtitle => self.state.sid,
+                    TrackKind::Video => 0,
+                };
+                let mut rows = vec![("Ninguno".to_string(), selected <= 0)];
+                for t in self.state.tracks_of(tk) {
+                    rows.push((crate::overlays::track_label(t), t.id == selected));
+                }
+                rows
+            }
+        }
+    }
+
+    pub(crate) fn submenu_len(&self, kind: Submenu) -> usize {
+        self.submenu_rows(kind).len()
+    }
+
+    fn current_submenu_index(&self, kind: Submenu) -> usize {
+        self.submenu_rows(kind)
+            .iter()
+            .position(|(_, current)| *current)
+            .unwrap_or(0)
+    }
+
+    /// Open the flyout submenu next to the (already open) context menu.
+    pub(crate) fn open_submenu(&mut self, kind: Submenu, cx: &mut Context<Self>) {
+        self.submenu = Some(kind);
+        self.submenu_selected = self.current_submenu_index(kind);
         self.activity(cx);
         cx.notify();
+    }
+
+    /// Open the aspect-ratio submenu: the context menu is shown with the
+    /// submenu expanded next to it (no separate screen).
+    pub(crate) fn open_aspect_menu(&mut self, cx: &mut Context<Self>) {
+        self.overlay = Some(Overlay::Menu);
+        self.submenu = Some(Submenu::Aspect);
+        self.menu_selected = 4;
+        self.submenu_selected = self.current_submenu_index(Submenu::Aspect);
+        self.activity(cx);
+        cx.notify();
+    }
+
+    /// Open a standalone submenu popup anchored above the quick-access icons.
+    pub(crate) fn open_quick_submenu(&mut self, kind: Submenu, cx: &mut Context<Self>) {
+        self.submenu = None;
+        self.submenu_selected = self.current_submenu_index(kind);
+        self.overlay = Some(Overlay::Submenu(kind));
+        self.activity(cx);
+        cx.notify();
+    }
+
+    /// Activate the submenu row at `index` for `kind`.
+    pub(crate) fn activate_submenu_item(
+        &mut self,
+        kind: Submenu,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        match kind {
+            Submenu::Aspect => self.choose_aspect(index, cx),
+            Submenu::Quality => self.choose_youtube_quality(index, cx),
+            Submenu::AudioTracks | Submenu::Subtitles => {
+                let tk = Self::submenu_track_kind(kind).unwrap_or(TrackKind::Audio);
+                let id = if index == 0 {
+                    0
+                } else {
+                    self.state
+                        .tracks_of(tk)
+                        .nth(index - 1)
+                        .map(|t| t.id)
+                        .unwrap_or(0)
+                };
+                let label = self
+                    .submenu_rows(kind)
+                    .get(index)
+                    .map(|(l, _)| l.clone())
+                    .unwrap_or_default();
+                self.player.select_track(tk, id);
+                self.submenu = None;
+                self.overlay = None;
+                self.set_toast(format!("{}: {label}", Self::submenu_title(kind)));
+                self.activity(cx);
+                cx.notify();
+            }
+        }
     }
 
     /// Applies the aspect-ratio submenu entry at `index` and closes the
@@ -537,10 +813,32 @@ impl PlayerView {
             return;
         };
         self.aspect_choice = index;
-        self.aspect_selected = index;
+        self.submenu_selected = index;
         self.player.set_aspect(value);
+        self.submenu = None;
         self.overlay = None;
         self.set_toast(format!("Relación de aspecto: {label}"));
+        self.activity(cx);
+        cx.notify();
+    }
+
+    /// Start playing the probed YouTube video at quality `index`.
+    pub(crate) fn choose_youtube_quality(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some((url, audio, label)) = self.youtube_probe.as_ref().and_then(|probe| {
+            probe
+                .qualities
+                .get(index)
+                .map(|q| (q.url.clone(), probe.audio_url.clone(), q.label.clone()))
+        }) else {
+            return;
+        };
+        self.youtube_quality_choice = index;
+        self.submenu_selected = index;
+        self.pending_audio = audio;
+        self.player.load(&url);
+        self.submenu = None;
+        self.overlay = None;
+        self.set_toast(format!("Calidad: {label}"));
         self.activity(cx);
         cx.notify();
     }
@@ -551,7 +849,6 @@ impl PlayerView {
     }
 
     // -- modal keystroke handling -----------------------------------------
-
     fn handle_url_keystroke(&mut self, ev: &KeystrokeEvent, cx: &mut Context<Self>) {
         let key = ev.keystroke.key.as_str();
         match key {
@@ -590,38 +887,101 @@ impl PlayerView {
         }
     }
 
-    fn handle_aspect_keystroke(&mut self, ev: &KeystrokeEvent, cx: &mut Context<Self>) -> bool {
+    /// Move the highlighted row of a submenu/list by `delta`.
+    fn move_submenu_selection(&mut self, kind: Submenu, delta: i32, cx: &mut Context<Self>) {
+        let len = self.submenu_len(kind);
+        if len == 0 {
+            return;
+        }
+        let cur = self.submenu_selected.min(len - 1) as i32;
+        let next = (cur + delta).clamp(0, len as i32 - 1) as usize;
+        if next != self.submenu_selected {
+            self.submenu_selected = next;
+            cx.notify();
+        }
+    }
+
+    fn handle_quick_submenu_keystroke(
+        &mut self,
+        kind: Submenu,
+        ev: &KeystrokeEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
         match ev.keystroke.key.as_str() {
             "escape" => {
                 self.close_overlay(cx);
                 true
             }
             "up" => {
-                if self.aspect_selected > 0 {
-                    self.aspect_selected -= 1;
-                    cx.notify();
-                }
+                self.move_submenu_selection(kind, -1, cx);
                 true
             }
             "down" => {
-                if self.aspect_selected + 1 < ASPECT_ITEMS.len() {
-                    self.aspect_selected += 1;
-                    cx.notify();
-                }
+                self.move_submenu_selection(kind, 1, cx);
                 true
             }
             "enter" => {
-                let index = self.aspect_selected;
-                self.choose_aspect(index, cx);
+                let index = self.submenu_selected;
+                self.activate_submenu_item(kind, index, cx);
                 true
             }
-            // Anything else (e.g. Ctrl+V) falls through to the global keymap.
+            _ => false,
+        }
+    }
+
+    fn handle_quality_picker_keystroke(
+        &mut self,
+        ev: &KeystrokeEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match ev.keystroke.key.as_str() {
+            "escape" => {
+                self.close_overlay(cx);
+                true
+            }
+            "up" => {
+                self.move_submenu_selection(Submenu::Quality, -1, cx);
+                true
+            }
+            "down" => {
+                self.move_submenu_selection(Submenu::Quality, 1, cx);
+                true
+            }
+            "enter" => {
+                let index = self.submenu_selected;
+                self.choose_youtube_quality(index, cx);
+                true
+            }
             _ => false,
         }
     }
 
     fn handle_menu_keystroke(&mut self, ev: &KeystrokeEvent, cx: &mut Context<Self>) -> bool {
-        match ev.keystroke.key.as_str() {
+        let key = ev.keystroke.key.as_str();
+        if let Some(kind) = self.submenu {
+            match key {
+                "escape" | "left" => {
+                    self.submenu = None;
+                    cx.notify();
+                    return true;
+                }
+                "up" => {
+                    self.move_submenu_selection(kind, -1, cx);
+                    return true;
+                }
+                "down" => {
+                    self.move_submenu_selection(kind, 1, cx);
+                    return true;
+                }
+                "enter" => {
+                    let index = self.submenu_selected;
+                    self.activate_submenu_item(kind, index, cx);
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+        match key {
             "escape" => {
                 self.close_overlay(cx);
                 true
@@ -639,6 +999,15 @@ impl PlayerView {
                     cx.notify();
                 }
                 true
+            }
+            "right" => {
+                if matches!(self.menu_selected, 4 | 5) {
+                    let index = self.menu_selected;
+                    self.activate_menu_item(index, cx);
+                    true
+                } else {
+                    false
+                }
             }
             "enter" => {
                 let index = self.menu_selected;
@@ -683,33 +1052,46 @@ impl PlayerView {
             }
             2 => self.paste_from_clipboard(cx),
             3 => {
+                self.submenu = None;
                 self.overlay = Some(Overlay::Tracks);
                 cx.notify();
             }
-            4 => {
-                self.open_aspect_menu(cx);
-            }
+            4 => self.open_submenu(Submenu::Aspect, cx),
             5 => {
+                if self.youtube_probe.is_some() {
+                    self.open_submenu(Submenu::Quality, cx);
+                } else {
+                    self.submenu = None;
+                    self.close_overlay(cx);
+                    self.set_toast(
+                        "La calidad solo está disponible para vídeos de YouTube".to_string(),
+                    );
+                    cx.notify();
+                }
+            }
+            6 => {
                 self.close_overlay(cx);
                 self.download_current(cx);
             }
-            6 => {
+            7 => {
                 self.close_overlay(cx);
                 self.player.zoom_delta(0.1);
                 self.activity(cx);
                 cx.notify();
             }
-            7 => {
+            8 => {
                 self.close_overlay(cx);
                 self.player.zoom_delta(-0.1);
                 self.activity(cx);
                 cx.notify();
             }
-            8 => {
+            9 => {
+                self.submenu = None;
                 self.overlay = Some(Overlay::Stats);
                 cx.notify();
             }
-            9 => {
+            10 => {
+                self.submenu = None;
                 self.overlay = Some(Overlay::Help);
                 cx.notify();
             }
@@ -821,7 +1203,7 @@ impl Render for PlayerView {
             }));
         }
 
-        root = root.child(self.render_video());
+        root = root.child(self.render_video(cx));
         if show_controls {
             root = root.child(self.render_controls(window, cx));
         }
@@ -841,14 +1223,29 @@ impl Render for PlayerView {
 
 impl PlayerView {
     /// The video surface: the latest decoded frame, letterboxed to fit.
-    fn render_video(&self) -> AnyElement {
-        match &self.frame {
+    /// Double-clicking it toggles fullscreen.
+    fn render_video(&self, cx: &mut Context<Self>) -> AnyElement {
+        let video = match &self.frame {
             Some(image) => img(image.clone())
                 .object_fit(ObjectFit::Contain)
                 .size_full()
                 .into_any_element(),
             None => div().size_full().bg(black()).into_any_element(),
-        }
+        };
+        div()
+            .size_full()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                    if ev.click_count >= 2 {
+                        window.toggle_fullscreen();
+                        this.activity(cx);
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(video)
+            .into_any_element()
     }
 
     /// Attach the global action handlers to the root div. Kept separate from

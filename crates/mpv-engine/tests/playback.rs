@@ -366,6 +366,35 @@ fn test_vertical_video_keeps_portrait_frames() {
 }
 
 #[test]
+fn test_replace_while_playing_switches_and_stays_loaded() {
+    let h = Harness::new(test_options());
+    h.load_and_wait(&fixture("test.mp4"));
+    h.wait_frames(3, Duration::from_secs(10));
+
+    // Replace the current media while it is playing (what drag-and-drop does).
+    let next = fixture("multi.mkv");
+    h.player.load(&next);
+    h.wait(Duration::from_secs(10), |r, s| {
+        r.errors.is_empty()
+            && s.path.as_deref().is_some_and(|p| p.ends_with("multi.mkv"))
+            && s.file_loaded
+    });
+    // Wait a little to make sure no late END_FILE from the old file clears it,
+    // and the new file's tracks are the current ones.
+    std::thread::sleep(Duration::from_millis(400));
+    let s = h.state();
+    assert_eq!(s.path.as_deref(), Some(next.as_str()));
+    assert!(s.file_loaded, "new file must remain marked loaded: {s:?}");
+    assert!(!s.idle, "new file must not be idle: {s:?}");
+    assert!(
+        s.tracks_of(TrackKind::Audio).count() >= 2,
+        "tracks must belong to the new file: {:?}",
+        s.tracks
+    );
+    h.player.shutdown();
+}
+
+#[test]
 fn test_playback_advances_time() {
     let h = Harness::new(test_options());
     h.load_and_wait(&fixture("test.mp4"));

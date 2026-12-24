@@ -5,7 +5,15 @@
 use gpui::prelude::*;
 use gpui::*;
 
-use crate::app::PlayerView;
+use crate::app::{PlayerView, Submenu};
+
+// Monochrome line icons (24x24, white strokes/fills). GPUI rasterizes SVGs
+// as alpha masks tinted with the element's text color, so these take the
+// button's `text_color`.
+const ICON_AUDIO_TRACKS: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"><path d="M4 10v4M8 7v10M12 3.5v17M16 8v8M20 10v4"/></svg>"##;
+const ICON_SUBTITLES: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4.5" width="18" height="13" rx="2.5"/><path d="M7 9.5h10M7 12.5h6"/><path d="M9 17.5l-1.6 2.6 3.4-1.6"/></svg>"##;
+const ICON_PIP: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2.2"/><rect x="12" y="11" width="7" height="5" rx="1" fill="#fff" stroke="none"/></svg>"##;
+const ICON_FULLSCREEN: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9V5.5A1.5 1.5 0 0 1 5.5 4H9M20 9V5.5A1.5 1.5 0 0 0 18.5 4H15M4 15v3.5A1.5 1.5 0 0 0 5.5 20H9M20 15v3.5a1.5 1.5 0 0 1-1.5 1.5H15"/></svg>"##;
 
 // Layout constants of the right-hand cluster, from the right edge inwards:
 // [pad][menu button][gap][volume slider][gap][mute button][pad]. They fix the
@@ -21,9 +29,10 @@ const VOL_RIGHT_OFFSET: f32 = BAR_PAD + SIDE_BTN + CLUSTER_GAP + VOL_W;
 impl PlayerView {
     pub(crate) fn render_controls(
         &self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let fullscreen = window.is_fullscreen();
         div()
             .absolute()
             .bottom_0()
@@ -32,7 +41,7 @@ impl PlayerView {
             .flex()
             .flex_col()
             .child(self.render_seek_bar(cx))
-            .child(self.render_control_row(cx))
+            .child(self.render_control_row(fullscreen, cx))
             .into_any_element()
     }
 
@@ -124,12 +133,21 @@ impl PlayerView {
     }
 
     /// The translucent control row: time (left), three circular transport
-    /// buttons (center), volume slider + context menu (right).
-    fn render_control_row(&self, cx: &mut Context<Self>) -> Div {
+    /// buttons (center), volume slider + quick-access icons (audio tracks,
+    /// subtitles, PiP, fullscreen) + context menu (right).
+    fn render_control_row(&self, fullscreen: bool, cx: &mut Context<Self>) -> Div {
         let paused = self.state.paused;
         let muted = self.state.mute;
         let volume = self.state.volume;
         let speed = self.state.speed;
+        let has_audio = self.state.tracks_of(mpv_engine::TrackKind::Audio).next().is_some();
+        let has_subtitles = self
+            .state
+            .tracks_of(mpv_engine::TrackKind::Subtitle)
+            .next()
+            .is_some();
+        let audio_active = self.state.aid > 0;
+        let subtitles_active = self.state.sid > 0;
 
         div()
             .w_full()
@@ -229,6 +247,50 @@ impl PlayerView {
                         }),
                     ))
                     .child(self.render_volume_slider(cx))
+                    // Quick-access icons: audio track, subtitles, PiP,
+                    // fullscreen (double-click on the video does it too).
+                    .child(self.round_svg_button(
+                        ICON_AUDIO_TRACKS,
+                        px(SIDE_BTN),
+                        "btn-audio-tracks",
+                        audio_active,
+                        !has_audio,
+                        cx.listener(|this, _ev, _w, cx| {
+                            this.open_quick_submenu(Submenu::AudioTracks, cx);
+                        }),
+                    ))
+                    .child(self.round_svg_button(
+                        ICON_SUBTITLES,
+                        px(SIDE_BTN),
+                        "btn-subtitles",
+                        subtitles_active,
+                        !has_subtitles,
+                        cx.listener(|this, _ev, _w, cx| {
+                            this.open_quick_submenu(Submenu::Subtitles, cx);
+                        }),
+                    ))
+                    .child(self.round_svg_button(
+                        ICON_PIP,
+                        px(SIDE_BTN),
+                        "btn-pip",
+                        self.pip.is_some() || self.pip_pending,
+                        false,
+                        cx.listener(|this, _ev, _w, cx| {
+                            this.toggle_pip(cx);
+                        }),
+                    ))
+                    .child(self.round_svg_button(
+                        ICON_FULLSCREEN,
+                        px(SIDE_BTN),
+                        "btn-fullscreen",
+                        fullscreen,
+                        false,
+                        cx.listener(|this, _ev, window, cx| {
+                            window.toggle_fullscreen();
+                            this.activity(cx);
+                            cx.notify();
+                        }),
+                    ))
                     .child(self.round_button(
                         "⋮",
                         px(SIDE_BTN),
@@ -315,6 +377,44 @@ impl PlayerView {
         let frac = ((f32::from(x) - left) / VOL_W).clamp(0.0, 1.0);
         self.player.set_volume(frac as f64 * 100.0);
         cx.notify();
+    }
+
+    /// A circular icon button with an inline SVG icon (tinted white).
+    /// `active` highlights the button; `disabled` dims it but it still
+    /// responds (so an empty list can explain itself).
+    fn round_svg_button(
+        &self,
+        icon: &'static [u8],
+        size: Pixels,
+        id: &'static str,
+        active: bool,
+        disabled: bool,
+        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> AnyElement {
+        let bg = if active {
+            white().opacity(0.30)
+        } else {
+            white().opacity(0.12)
+        };
+        let fg = if disabled {
+            white().opacity(0.40)
+        } else {
+            white()
+        };
+        div()
+            .id(id)
+            .size(size)
+            .rounded_full()
+            .bg(bg)
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(fg)
+            .cursor_pointer()
+            .hover(|style| style.bg(white().opacity(0.24)))
+            .on_click(on_click)
+            .child(svg().data(icon).size(px(20.0)).text_color(fg))
+            .into_any_element()
     }
 
     /// A circular icon button (transport, mute, menu).

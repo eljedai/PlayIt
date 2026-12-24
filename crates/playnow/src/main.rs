@@ -10,6 +10,7 @@ mod download;
 mod headless_ui;
 mod native_dialog;
 mod overlays;
+mod pip;
 mod snapshot;
 mod torrent;
 mod youtube;

@@ -1,11 +1,16 @@
-//! Overlay panels (tracks, help, stats, URL dialog, context menu) and toasts.
-//! Rendering lives here as `impl PlayerView` methods.
+//! Overlay panels (tracks, help, stats, URL dialog, context menu, submenus,
+//! YouTube quality chooser) and toasts. Rendering lives here as `impl
+//! PlayerView` methods.
 
 use gpui::prelude::*;
 use gpui::*;
 use mpv_engine::{Track, TrackKind};
 
-use crate::app::{ASPECT_ITEMS, Overlay, PlayerView};
+use crate::app::{MENU_ITEMS, Overlay, PlayerView, Submenu};
+
+const SUBMENU_W: f32 = 300.0;
+const SUBMENU_ROW_H: f32 = 32.0;
+const SUBMENU_HEADER_H: f32 = 30.0;
 
 impl PlayerView {
     pub(crate) fn render_overlay(
@@ -19,7 +24,8 @@ impl PlayerView {
             Some(Overlay::Help) => self.render_help(cx),
             Some(Overlay::Stats) => self.render_stats(cx),
             Some(Overlay::Menu) => self.render_menu(window, cx),
-            Some(Overlay::Aspect) => self.render_aspect_menu(cx),
+            Some(Overlay::Submenu(kind)) => self.render_quick_submenu(kind, cx),
+            Some(Overlay::QualityPicker) => self.render_quality_picker(cx),
             None => div().into_any_element(),
         }
     }
@@ -50,7 +56,7 @@ impl PlayerView {
             .into_any_element()
     }
 
-    /// Persistent pill in the top-right corner while a download runs.
+    /// Persistent pill in the bottom-right corner while a download runs.
     pub(crate) fn render_download_status(&self) -> AnyElement {
         let Some(text) = &self.download_status else {
             return div().into_any_element();
@@ -107,14 +113,89 @@ impl PlayerView {
         )
     }
 
+    // -- Submenu widgets ------------------------------------------------------
+
+    /// Rows for a submenu list: `(label, is_current)`, with the keyboard
+    /// highlight on `submenu_selected`; clicking activates the row.
+    fn submenu_rows_for(&self, kind: Submenu, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        self.submenu_rows(kind)
+            .into_iter()
+            .enumerate()
+            .map(|(i, (label, current))| {
+                let highlighted = i == self.submenu_selected;
+                div()
+                    .id(format!("submenu-{kind:?}-{i}"))
+                    .h(px(SUBMENU_ROW_H))
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .when(highlighted, |d| d.bg(white().opacity(0.16)))
+                    .hover(|s| s.bg(white().opacity(0.10)))
+                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        cx.stop_propagation();
+                        this.activate_submenu_item(kind, i, cx);
+                    }))
+                    .on_mouse_move(cx.listener(move |this, _ev, _w, cx| {
+                        if this.submenu_selected != i {
+                            this.submenu_selected = i;
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        div()
+                            .w(px(16.0))
+                            .flex_none()
+                            .text_color(rgb(0x9ecbff))
+                            .child(if current { "●" } else { "" }),
+                    )
+                    .child(div().flex_1().child(label))
+                    .into_any_element()
+            })
+            .collect()
+    }
+
+    /// A submenu panel: header + rows, styled like the context menu.
+    fn submenu_panel(&self, kind: Submenu, cx: &mut Context<Self>) -> AnyElement {
+        let rows = self.submenu_rows_for(kind, cx);
+        div()
+            .id(format!("submenu-panel-{kind:?}"))
+            .w(px(SUBMENU_W))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p(px(6.0))
+            .rounded(px(8.0))
+            .bg(rgb(0x1c1c1c).opacity(0.97))
+            .border_1()
+            .border_color(white().opacity(0.14))
+            .shadow_lg()
+            .text_color(white())
+            .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+            .child(
+                div()
+                    .h(px(SUBMENU_HEADER_H - 6.0))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .text_sm()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(0x9ecbff))
+                    .child(Self::submenu_title(kind)),
+            )
+            .children(rows)
+            .into_any_element()
+    }
+
     // -- Context menu ---------------------------------------------------------
 
     /// The context menu: a small panel opened near its trigger point (or the
-    /// bottom-right corner for keyboard/menu-button activation). Clicking the
-    /// dimmed backdrop closes it; rows also respond to hover and arrow keys.
+    /// bottom-right corner for keyboard/menu-button activation). Entries with
+    /// options ("Relación de aspecto", "Calidad de YouTube") open a flyout
+    /// submenu next to the panel. Clicking the backdrop closes everything.
     fn render_menu(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        use crate::app::MENU_ITEMS;
-
         const MENU_W: f32 = 264.0;
         const ROW_H: f32 = 34.0;
         let menu_h = ROW_H * MENU_ITEMS.len() as f32 + 12.0;
@@ -132,6 +213,7 @@ impl PlayerView {
         let mut rows: Vec<AnyElement> = Vec::with_capacity(MENU_ITEMS.len());
         for (i, (icon, label)) in MENU_ITEMS.iter().enumerate() {
             let selected = i == self.menu_selected;
+            let has_submenu = matches!(i, 4 | 5);
             rows.push(
                 div()
                     .id(format!("menu-item-{i}"))
@@ -145,6 +227,7 @@ impl PlayerView {
                     .when(selected, |d| d.bg(white().opacity(0.16)))
                     .hover(|s| s.bg(white().opacity(0.10)))
                     .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        cx.stop_propagation();
                         this.activate_menu_item(i, cx);
                     }))
                     .on_mouse_move(cx.listener(move |this, _ev, _w, cx| {
@@ -155,11 +238,54 @@ impl PlayerView {
                     }))
                     .child(div().w(px(24.0)).text_center().child(*icon))
                     .child(div().flex_1().child(*label))
+                    .when(has_submenu, |d| {
+                        d.child(div().text_color(white().opacity(0.55)).child("›"))
+                    })
                     .into_any_element(),
             );
         }
 
-        div()
+        let panel = div()
+            .id("menu-panel")
+            .absolute()
+            .left(px(x))
+            .top(px(y))
+            .w(px(MENU_W))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p(px(6.0))
+            .rounded(px(8.0))
+            .bg(rgb(0x1c1c1c).opacity(0.97))
+            .border_1()
+            .border_color(white().opacity(0.14))
+            .shadow_lg()
+            .text_color(white())
+            .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+            .children(rows);
+
+        // Flyout submenu: right of the menu when it fits, else to the left,
+        // aligned with the parent entry that owns it.
+        let flyout = self.submenu.map(|kind| {
+            let row_count = self.submenu_rows(kind).len();
+            let sub_h = SUBMENU_HEADER_H + row_count as f32 * SUBMENU_ROW_H + 20.0;
+            let right_x = x + MENU_W + 4.0;
+            let sx = if right_x + SUBMENU_W <= win_w - 8.0 {
+                right_x
+            } else {
+                (x - SUBMENU_W - 4.0).max(8.0)
+            };
+            let anchor_y = y + 6.0 + self.menu_selected as f32 * ROW_H;
+            let sy = anchor_y.clamp(8.0, (win_h - sub_h - 8.0).max(8.0));
+            div()
+                .absolute()
+                .left(px(sx))
+                .top(px(sy))
+                .child(self.submenu_panel(kind, cx))
+                .into_any_element()
+        });
+
+        let mut backdrop = div()
             .id("menu-backdrop")
             .absolute()
             .top_0()
@@ -168,75 +294,52 @@ impl PlayerView {
             .bottom_0()
             .bg(black().opacity(0.25))
             .on_click(cx.listener(|this, _ev, _w, cx| {
-                // Clicking the backdrop closes the menu — but a row click has
-                // already switched the overlay (or quit) by the time this
-                // bubbles up, so only close while the menu is still open.
                 if this.overlay == Some(Overlay::Menu) {
+                    this.close_overlay(cx);
+                }
+            }))
+            .child(panel);
+        if let Some(flyout) = flyout {
+            backdrop = backdrop.child(flyout);
+        }
+        backdrop.into_any_element()
+    }
+
+    /// Standalone list popup (audio/subtitle quick access from the control
+    /// bar): transparent click-catcher + panel anchored above the quick icons.
+    fn render_quick_submenu(&self, kind: Submenu, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .id("quick-submenu-backdrop")
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .on_click(cx.listener(|this, _ev, _w, cx| {
+                if matches!(this.overlay, Some(Overlay::Submenu(_))) {
                     this.close_overlay(cx);
                 }
             }))
             .child(
                 div()
                     .absolute()
-                    .left(px(x))
-                    .top(px(y))
-                    .w(px(MENU_W))
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .p(px(6.0))
-                    .rounded(px(8.0))
-                    .bg(rgb(0x1c1c1c).opacity(0.97))
-                    .border_1()
-                    .border_color(white().opacity(0.14))
-                    .shadow_lg()
-                    .text_color(white())
-                    .children(rows),
+                    .bottom(px(96.0))
+                    .right(px(16.0))
+                    .child(self.submenu_panel(kind, cx)),
             )
             .into_any_element()
     }
 
-    // -- Aspect ratio submenu -------------------------------------------------
-
-    fn render_aspect_menu(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut rows: Vec<AnyElement> = Vec::with_capacity(ASPECT_ITEMS.len());
-        for (i, (label, _)) in ASPECT_ITEMS.iter().enumerate() {
-            let highlighted = i == self.aspect_selected;
-            let current = i == self.aspect_choice;
-            rows.push(
-                div()
-                    .id(format!("aspect-item-{i}"))
-                    .px_3()
-                    .py_2()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .rounded(px(4.0))
-                    .cursor_pointer()
-                    .when(highlighted, |d| d.bg(white().opacity(0.16)))
-                    .hover(|s| s.bg(white().opacity(0.10)))
-                    .on_click(cx.listener(move |this, _ev, _w, cx| {
-                        this.choose_aspect(i, cx);
-                    }))
-                    .on_mouse_move(cx.listener(move |this, _ev, _w, cx| {
-                        if this.aspect_selected != i {
-                            this.aspect_selected = i;
-                            cx.notify();
-                        }
-                    }))
-                    .child(
-                        div()
-                            .w(px(18.0))
-                            .text_color(rgb(0x9ecbff))
-                            .child(if current { "●" } else { "" }),
-                    )
-                    .child(div().flex_1().child(*label))
-                    .into_any_element(),
-            );
-        }
-
+    /// YouTube quality chooser shown when a YouTube URL is detected.
+    fn render_quality_picker(&self, cx: &mut Context<Self>) -> AnyElement {
+        let title = self
+            .youtube_probe
+            .as_ref()
+            .and_then(|p| p.title.clone())
+            .unwrap_or_else(|| "Vídeo de YouTube".to_string());
+        let rows = self.submenu_rows_for(Submenu::Quality, cx);
         overlay_shell(
-            "Relación de aspecto",
+            "Calidad del vídeo",
             div()
                 .flex()
                 .flex_col()
@@ -244,11 +347,16 @@ impl PlayerView {
                 .child(
                     div()
                         .text_sm()
+                        .text_color(rgb(0xd0d0d0))
+                        .whitespace_normal()
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .pb_1()
+                        .text_sm()
                         .text_color(rgb(0x9a9a9a))
-                        .child(
-                            "Elige cómo encajar el vídeo en la ventana. \
-                             Auto respeta la relación propia del medio.",
-                        ),
+                        .child("Elige la calidad de reproducción:"),
                 )
                 .children(rows)
                 .child(
@@ -256,7 +364,7 @@ impl PlayerView {
                         .pt_2()
                         .text_sm()
                         .text_color(rgb(0x9a9a9a))
-                        .child("↑/↓ selecciona · Enter aplica · Esc cancela"),
+                        .child("↑/↓ selecciona · Enter reproduce · Esc cancela"),
                 ),
         )
     }
@@ -390,7 +498,7 @@ impl PlayerView {
     // -- Help ---------------------------------------------------------------
 
     fn render_help(&self, _cx: &mut Context<Self>) -> AnyElement {
-        const KEYS: [(&str, &str); 24] = [
+        const KEYS: [(&str, &str); 25] = [
             ("Espacio", "Reproducir / pausar"),
             ("← / →", "Retroceder / avanzar 10 s"),
             ("↑ / ↓", "Volumen ±2%"),
@@ -400,6 +508,7 @@ impl PlayerView {
             ("Arrastrar", "Soltar un archivo para abrirlo"),
             ("M", "Silenciar"),
             ("F", "Pantalla completa"),
+            ("Doble clic", "Pantalla completa"),
             ("S", "Captura (PNG)"),
             ("T", "Seleccionar pistas"),
             ("O", "Abrir archivo (explorador nativo)"),
@@ -500,7 +609,7 @@ impl PlayerView {
 }
 
 /// Human-readable label for a track: title, else lang, else "#index".
-fn track_label(t: &Track) -> String {
+pub(crate) fn track_label(t: &Track) -> String {
     if let Some(title) = &t.title {
         if !title.is_empty() {
             return title.clone();

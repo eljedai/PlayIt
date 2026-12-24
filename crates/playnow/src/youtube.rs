@@ -7,6 +7,11 @@
 //! the audio URL is attached with the `audio-add` command once the file is
 //! loaded (mpv keeps both streams in sync by itself).
 //!
+//! [`probe`] returns every selectable video quality (one per resolution/fps,
+//! best codec/bitrate in each group) plus the best audio stream, so the UI can
+//! let the user pick a quality when a YouTube URL is detected. [`resolve`]
+//! is the "highest quality" shortcut used by downloads.
+//!
 //! The `audio-file` option cannot be used for this: it is a CLI/config-only
 //! alias that `mpv_set_option_string` rejects ("option not found").
 //!
@@ -17,10 +22,11 @@
 //!
 //! `yt-dlp` remains as a silent fallback when innertube-rs fails.
 
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Context as _, Result, anyhow, bail};
 use innertube_rs::endpoints::player::resolve_stream_url_full;
 use innertube_rs::{Innertube, SessionOptions, StreamingFormat};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::process::Command;
 
 #[derive(Debug, Clone)]
@@ -37,6 +43,29 @@ pub(crate) struct YoutubeStream {
     pub(crate) video_size: Option<u64>,
     /// `Content-Length` of the audio stream, when known.
     pub(crate) audio_size: Option<u64>,
+}
+
+/// One selectable video quality: a resolution/fps group with the best
+/// codec/bitrate available for it and its already-decoded stream URL.
+#[derive(Debug, Clone)]
+pub(crate) struct YoutubeQuality {
+    /// Display label, e.g. `4K60 · 3840×2160` or `1080p · 1920×1080`.
+    pub(crate) label: String,
+    /// Direct video-only URL for this quality.
+    pub(crate) url: String,
+    /// `Content-Length` of this stream, when known.
+    pub(crate) size: Option<u64>,
+}
+
+/// Result of probing a YouTube URL: metadata, the best audio stream and every
+/// selectable video quality (highest first).
+#[derive(Debug, Clone)]
+pub(crate) struct YoutubeProbe {
+    pub(crate) title: Option<String>,
+    pub(crate) duration: Option<f64>,
+    pub(crate) audio_url: Option<String>,
+    pub(crate) audio_size: Option<u64>,
+    pub(crate) qualities: Vec<YoutubeQuality>,
 }
 
 /// True for youtube.com / youtu.be links (watch, shorts, embed, …).
@@ -107,6 +136,7 @@ fn audio_rank(f: &StreamingFormat) -> (bool, u64, u64) {
 }
 
 /// Pick the best video-only format and, if any, the best audio-only format.
+#[cfg(test)]
 fn pick_streams(formats: &[StreamingFormat]) -> Option<(&StreamingFormat, Option<&StreamingFormat>)> {
     let video = formats
         .iter()
@@ -119,8 +149,72 @@ fn pick_streams(formats: &[StreamingFormat]) -> Option<(&StreamingFormat, Option
     Some((video, audio))
 }
 
-/// Resolve with innertube-rs using the MWEB client (see module docs).
-async fn resolve_innertube(url: &str) -> Result<YoutubeStream> {
+/// Human label for a quality row, e.g. `4K60 · 3840×2160` or `1080p · 1920×1080`.
+fn quality_label(width: u32, height: u32, fps: u32) -> String {
+    let short = width.min(height);
+    let base = if short >= 4320 {
+        "8K".to_string()
+    } else if short >= 2160 {
+        "4K".to_string()
+    } else if short >= 1440 {
+        "1440p".to_string()
+    } else {
+        format!("{short}p")
+    };
+    let fps_part = if fps > 30 {
+        fps.to_string()
+    } else {
+        String::new()
+    };
+    format!("{base}{fps_part} · {width}×{height}")
+}
+
+/// One entry per distinct (short side, long side, fps), keeping the best
+/// codec/bitrate in each group; sorted from best to worst.
+fn select_qualities(formats: &[StreamingFormat]) -> Vec<(&StreamingFormat, String)> {
+    let mut groups: BTreeMap<(u32, u32, u32), &StreamingFormat> = BTreeMap::new();
+    for f in formats.iter().filter(|f| f.is_video_only()) {
+        let (Some(w), Some(h)) = (f.width, f.height) else {
+            continue;
+        };
+        if w == 0 || h == 0 {
+            continue;
+        }
+        let fps = f.fps.unwrap_or(30);
+        let key = (w.min(h), w.max(h), fps);
+        match groups.get(&key) {
+            Some(existing) if video_rank(existing) >= video_rank(f) => {}
+            _ => {
+                groups.insert(key, f);
+            }
+        }
+    }
+    let mut chosen: Vec<(&StreamingFormat, String)> = groups
+        .into_values()
+        .map(|f| {
+            (
+                f,
+                quality_label(
+                    f.width.unwrap_or(0),
+                    f.height.unwrap_or(0),
+                    f.fps.unwrap_or(30),
+                ),
+            )
+        })
+        .collect();
+    chosen.sort_by_key(|(f, _)| std::cmp::Reverse(video_rank(f)));
+    chosen
+}
+
+fn size_of(f: Option<&StreamingFormat>) -> Option<u64> {
+    f.and_then(|f| f.content_length.as_deref())
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|n| *n > 0)
+}
+
+/// Probe with innertube-rs using the MWEB client (see module docs): one
+/// player request yields the metadata and every available stream.
+async fn probe_innertube(url: &str) -> Result<YoutubeProbe> {
     let id = video_id(url).ok_or_else(|| anyhow!("URL de YouTube no reconocida: {url}"))?;
     let yt = Innertube::with_options(SessionOptions {
         client_name: Some("MWEB".to_string()),
@@ -129,7 +223,6 @@ async fn resolve_innertube(url: &str) -> Result<YoutubeStream> {
     .await
     .context("innertube-rs no pudo inicializarse")?;
 
-    // One player request gives us the metadata and every available format.
     let info = yt
         .get_video_info(&id)
         .await
@@ -146,15 +239,17 @@ async fn resolve_innertube(url: &str) -> Result<YoutubeStream> {
         .as_ref()
         .map(|s| s.adaptive_formats.as_slice())
         .unwrap_or(&[]);
-    let (video, audio) = pick_streams(formats).context("sin flujo de video para este vídeo")?;
-    let video = video.clone();
-    let audio = audio.cloned();
-    let size_of = |f: Option<&StreamingFormat>| -> Option<u64> {
-        f.and_then(|f| f.content_length.as_deref())
-            .and_then(|s| s.parse::<u64>().ok())
-            .filter(|n| *n > 0)
+
+    let selected = select_qualities(formats);
+    let best_fmt = selected.first().map(|(f, _)| *f);
+    let Some(best_fmt) = best_fmt else {
+        bail!("sin flujo de video para este vídeo");
     };
-    let video_size = size_of(Some(&video));
+    let audio = formats
+        .iter()
+        .filter(|f| f.is_audio_only())
+        .max_by_key(|f| audio_rank(f))
+        .cloned();
     let audio_size = size_of(audio.as_ref());
 
     let duration = info
@@ -165,43 +260,84 @@ async fn resolve_innertube(url: &str) -> Result<YoutubeStream> {
         .or_else(|| {
             audio
                 .as_ref()
-                .or(Some(&video))
+                .or(Some(best_fmt))
                 .and_then(|f| f.approx_duration_ms.as_deref())
                 .and_then(|ms| ms.parse::<f64>().ok())
                 .map(|ms| ms / 1000.0)
         });
 
     let po_token = yt.session.po_token.as_deref();
-    let playback_url = resolve_stream_url_full(&video, &yt.player.decipherer, po_token, None)
-        .context("no se pudo resolver la URL del flujo de video")?;
+    let mut qualities = Vec::with_capacity(selected.len());
+    for (fmt, label) in selected {
+        let Ok(resolved) = resolve_stream_url_full(fmt, &yt.player.decipherer, po_token, None)
+        else {
+            continue;
+        };
+        qualities.push(YoutubeQuality {
+            label,
+            url: resolved,
+            size: size_of(Some(fmt)),
+        });
+    }
+    if qualities.is_empty() {
+        bail!("no se pudo resolver ninguna calidad de vídeo");
+    }
+
     // Audio is optional: a failure here still leaves a playable video.
     let audio_url = audio.and_then(|f| {
         resolve_stream_url_full(&f, &yt.player.decipherer, po_token, None).ok()
     });
 
-    Ok(YoutubeStream {
-        playback_url,
-        audio_url,
+    Ok(YoutubeProbe {
         title,
         duration,
-        video_size,
+        audio_url,
         audio_size,
+        qualities,
     })
 }
 
-/// Resolve a YouTube URL: innertube-rs first, silent `yt-dlp` fallback.
-pub(crate) fn resolve(url: &str) -> Result<YoutubeStream> {
+/// Probe a YouTube URL: innertube-rs first, silent `yt-dlp` fallback (which
+/// yields a single "best" muxed option).
+pub(crate) fn probe(url: &str) -> Result<YoutubeProbe> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .context("runtime tokio para innertube-rs")?;
-    match rt.block_on(resolve_innertube(url)) {
-        Ok(stream) => Ok(stream),
+    match rt.block_on(probe_innertube(url)) {
+        Ok(probe) => Ok(probe),
         Err(e) => {
             log::warn!("innertube-rs falló ({e}); probando yt-dlp");
-            resolve_ytdlp(url)
+            let stream = resolve_ytdlp(url)?;
+            Ok(YoutubeProbe {
+                title: stream.title,
+                duration: stream.duration,
+                audio_url: None,
+                audio_size: None,
+                qualities: vec![YoutubeQuality {
+                    label: "Máxima (respaldo yt-dlp)".to_string(),
+                    url: stream.playback_url,
+                    size: None,
+                }],
+            })
         }
     }
+}
+
+/// Resolve a YouTube URL at the highest available quality (downloads).
+pub(crate) fn resolve(url: &str) -> Result<YoutubeStream> {
+    let probe = probe(url)?;
+    let Some(best) = probe.qualities.into_iter().next() else {
+        return Err(anyhow!("sin flujo de video para este vídeo"));
+    };
+    Ok(YoutubeStream {
+        playback_url: best.url,
+        audio_url: probe.audio_url,
+        title: probe.title,
+        duration: probe.duration,
+        video_size: best.size,
+        audio_size: probe.audio_size,
+    })
 }
 
 /// Legacy fallback: `yt-dlp -J` picking a progressive (muxed) format.
@@ -359,21 +495,56 @@ mod tests {
         assert!(pick_streams(&[audio("opus", 128_000)]).is_none());
     }
 
+    #[test]
+    fn lists_qualities_highest_first_and_best_codec_per_group() {
+        let formats = vec![
+            video(1920, 1080, 60, 6_000_000),
+            video(3840, 2160, 60, 12_000_000), // AV1, lower bitrate
+            video(3840, 2160, 60, 25_000_000), // VP9, best in the 4K60 group
+            video(3840, 2160, 30, 9_000_000),
+            video(1920, 1080, 30, 5_000_000),
+            video(1280, 720, 60, 3_000_000),
+            video(1080, 1920, 30, 4_000_000), // portrait (Shorts)
+            audio("opus", 130_000),
+        ];
+        let q = select_qualities(&formats);
+        let labels: Vec<&str> = q.iter().map(|(_, l)| l.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "4K60 · 3840×2160",
+                "4K · 3840×2160",
+                "1080p60 · 1920×1080",
+                "1080p · 1920×1080",
+                "720p60 · 1280×720",
+            ]
+        );
+        assert_eq!(q[0].0.bitrate, 25_000_000, "best codec/bitrate in group");
+    }
+
     /// Live-network check of the full resolution path (innertube-rs, MWEB
     /// client). Not part of the default suite: run with
     /// `cargo test -p playnow -- --ignored`.
     #[test]
     #[ignore]
     fn resolves_real_video() {
-        let stream = resolve("https://www.youtube.com/watch?v=2Ny67SAw7JA").expect("resolve");
-        assert!(stream.playback_url.starts_with("https://"), "{}", stream.playback_url);
-        assert!(
-            stream.audio_url.as_deref().unwrap_or("").starts_with("https://"),
-            "audio stream missing: {:?}",
-            stream.audio_url
+        let url = "https://www.youtube.com/watch?v=2Ny67SAw7JA";
+        let probe = probe(url).expect("probe");
+        assert!(probe.title.is_some(), "title missing");
+        assert!(probe.duration.is_some(), "duration missing");
+        assert!(probe.audio_url.as_deref().unwrap_or("").starts_with("https://"));
+        assert!(probe.qualities.len() >= 3, "qualities: {:?}", probe.qualities);
+        let best = &probe.qualities[0];
+        assert!(best.label.starts_with("4K60"), "best: {}", best.label);
+        assert!(best.url.starts_with("https://"));
+        eprintln!(
+            "title: {:?} duration: {:?} qualities: {:?}",
+            probe.title,
+            probe.duration,
+            probe.qualities.iter().map(|q| &q.label).collect::<Vec<_>>()
         );
-        assert!(stream.title.is_some(), "title missing");
-        assert!(stream.duration.is_some(), "duration missing");
-        eprintln!("title: {:?} duration: {:?}", stream.title, stream.duration);
+        let stream = resolve(url).expect("resolve");
+        assert!(stream.video_size.is_some_and(|s| s > 1_000_000));
+        assert!(stream.audio_url.is_some());
     }
 }

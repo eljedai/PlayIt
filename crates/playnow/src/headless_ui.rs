@@ -132,7 +132,7 @@ fn renders_player_ui_offscreen() {
         if let Ok(e) = view.downcast::<PlayerView>() {
             e.update(cx, |v, cx| {
                 v.open_aspect_menu(cx);
-                v.aspect_selected = 2;
+                v.submenu_selected = 2;
                 cx.notify();
             });
         }
@@ -273,13 +273,83 @@ fn external_file_drop_starts_playback() {
         has_frame,
         "the external file drop did not start playback"
     );
+
+    // Dropping another video while one is playing must switch to the new one.
+    // Use a copy of the 60 s fixture so the new file cannot end mid-check.
+    let media_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/tmp/test-media");
+    let other = media_dir.join("vivid-drop.mp4");
+    if !other.exists() {
+        let _ = std::fs::copy(media_dir.join("vivid.mp4"), &other);
+    }
+    if other.exists() {
+        let other_str = std::fs::canonicalize(&other)
+            .unwrap_or_else(|_| other.clone())
+            .to_string_lossy()
+            .into_owned();
+        let paths = ExternalPaths([other.clone()].into_iter().collect());
+        let position = point(px(480.0), px(270.0));
+        ctx.update_window(handle.into(), |_, window, cx| {
+            window.dispatch_event(
+                FileDropEvent::Entered {
+                    position,
+                    paths: paths.clone(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+        })
+        .expect("failed to dispatch second Entered");
+        ctx.update_window(handle.into(), |_, window, cx| {
+            window.dispatch_event(
+                FileDropEvent::Submit { position }.to_platform_input(),
+                cx,
+            );
+        })
+        .expect("failed to dispatch second Submit");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let mut switched = false;
+        let mut last: (Option<String>, bool, bool) = (None, false, false);
+        while std::time::Instant::now() < deadline {
+            ctx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(25));
+            let (sw, snap) = ctx
+                .update_window(handle.into(), |view, _, cx| {
+                    view.downcast::<PlayerView>()
+                        .map(|e| {
+                            let v = e.read(cx);
+                            let ok = v
+                                .state
+                                .path
+                                .as_deref()
+                                .is_some_and(|p| p == other_str.as_str())
+                                && v.state.file_loaded;
+                            (ok, (v.state.path.clone(), v.state.file_loaded, v.state.idle))
+                        })
+                        .unwrap_or((false, (None, false, false)))
+                })
+                .unwrap_or((false, (None, false, false)));
+            switched = sw;
+            last = snap;
+            if switched {
+                break;
+            }
+        }
+        assert!(
+            switched,
+            "dropping a video while another is playing must switch to it \
+             (path={:?}, file_loaded={}, idle={})",
+            last.0, last.1, last.2
+        );
+    }
 }
 
 /// Aspect-ratio submenu: opening it shows the selector, choosing an entry
 /// applies the override to mpv, and loading a new medium resets it to auto.
 #[test]
 fn aspect_choice_applies_to_engine_and_resets_on_new_load() {
-    use crate::app::{ASPECT_ITEMS, Overlay};
+    use crate::app::{ASPECT_ITEMS, Overlay, Submenu};
 
     let (ui_tx, ui_rx) = futures::channel::mpsc::unbounded::<UiEvent>();
     let engine_tx = ui_tx.clone();
@@ -312,10 +382,12 @@ fn aspect_choice_applies_to_engine_and_resets_on_new_load() {
             };
             e.update(cx, |v, cx| {
                 v.open_aspect_menu(cx);
-                let opened = v.overlay == Some(Overlay::Aspect);
+                let opened = v.overlay == Some(Overlay::Menu)
+                    && v.submenu == Some(Submenu::Aspect);
                 v.choose_aspect(1, cx); // 16:9
                 opened
                     && v.overlay.is_none()
+                    && v.submenu.is_none()
                     && v.aspect_choice == 1
                     && ASPECT_ITEMS[1].1 == Some("16:9")
             })
@@ -449,7 +521,7 @@ fn download_events_and_source_gating() {
                 };
                 e.update(cx, |v, cx| {
                     v.source = source.clone();
-                    v.activate_menu_item(5, cx); // "Descargar vídeo"
+                    v.activate_menu_item(6, cx); // "Descargar vídeo"
                     let toast = v.toast.as_ref().map(|(m, _)| m.clone()).unwrap_or_default();
                     !v.downloading && v.download_status.is_none() && toast.contains("solo está disponible")
                 })
@@ -468,7 +540,7 @@ fn download_events_and_source_gating() {
                 v.source = Some(LoadedSource::Youtube(
                     "https://www.youtube.com/watch?v=x".to_string(),
                 ));
-                v.activate_menu_item(5, cx);
+                v.activate_menu_item(6, cx);
                 v.downloading
                     && v.download_status
                         .as_deref()
@@ -646,4 +718,362 @@ fn vertical_and_rotated_videos_render_centered_with_black_bars() {
             .join(format!("../../target/tmp/ui-headless-{name}.png"));
         img.save(&out).expect("failed to save screenshot");
     }
+}
+/// Submenu & YouTube quality flow: a probe result opens the quality chooser,
+/// choosing a quality starts playback, the context menu's "Calidad de
+/// YouTube" opens a flyout submenu, and the quick audio-track popup lists
+/// tracks and selects them. A synthetic probe pointing at a local fixture
+/// keeps the test offline.
+#[test]
+fn submenus_and_youtube_quality_chooser() {
+    use crate::app::{Overlay, Submenu};
+    use crate::youtube::{YoutubeProbe, YoutubeQuality};
+
+    let video = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/tmp/test-media/test.mp4");
+    if !video.exists() {
+        eprintln!("skipping: fixture {} missing", video.display());
+        return;
+    }
+    let video_path = video.to_string_lossy().into_owned();
+
+    let (ui_tx, ui_rx) = futures::channel::mpsc::unbounded::<UiEvent>();
+    let engine_tx = ui_tx.clone();
+    let player = Player::new(
+        PlayerOptions {
+            audio: false,
+            ..Default::default()
+        },
+        move |ev| {
+            let _ = engine_tx.unbounded_send(UiEvent::Engine(ev));
+        },
+    );
+    let mut ctx = HeadlessAppContext::with_platform(
+        Arc::new(CosmicTextSystem::new("Noto Sans")),
+        Arc::new(()),
+        || Ok(Some(Box::new(WgpuHeadlessRenderer::new()?))),
+    );
+    let player_ui = player.clone();
+    let view_tx = ui_tx.clone();
+    let handle = ctx
+        .open_window(size(px(960.0), px(540.0)), move |window, cx| {
+            cx.new(|cx| PlayerView::new(player_ui.clone(), view_tx.clone(), ui_rx, None, window, cx))
+        })
+        .expect("failed to open headless window");
+
+    let probe = YoutubeProbe {
+        title: Some("Vídeo de prueba".into()),
+        duration: Some(2.0),
+        audio_url: None,
+        audio_size: None,
+        qualities: vec![
+            YoutubeQuality {
+                label: "4K60 · 3840×2160".into(),
+                url: video_path.clone(),
+                size: Some(1),
+            },
+            YoutubeQuality {
+                label: "1080p · 1920×1080".into(),
+                url: video_path.clone(),
+                size: Some(1),
+            },
+        ],
+    };
+
+    // Probe event (generation 0 = the freshly created view) opens the chooser.
+    ui_tx
+        .unbounded_send(UiEvent::YoutubeProbed(0, Ok(probe)))
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut picker_open = false;
+    while std::time::Instant::now() < deadline {
+        ctx.run_until_parked();
+        picker_open = ctx
+            .update_window(handle.into(), |view, _, cx| {
+                view.downcast::<PlayerView>()
+                    .map(|e| {
+                        let v = e.read(cx);
+                        v.overlay == Some(Overlay::QualityPicker)
+                            && v.submenu_rows(Submenu::Quality).len() == 2
+                            && v.submenu_rows(Submenu::Quality)[0].1
+                    })
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false);
+        if picker_open {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(picker_open, "probe event must open the quality chooser");
+
+    // Capture the chooser, then pick the second (1080p) entry.
+    ctx.update_window(handle.into(), |_, _, _| {})
+        .expect("quality picker must render");
+    let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/tmp/ui-headless-quality.png");
+    ctx.capture_screenshot(handle.into())
+        .expect("failed to capture screenshot")
+        .save(&out)
+        .expect("failed to save screenshot");
+
+    ctx.update_window(handle.into(), |view, _, cx| {
+        if let Ok(e) = view.downcast::<PlayerView>() {
+            e.update(cx, |v, cx| v.choose_youtube_quality(1, cx));
+        }
+    })
+    .expect("choose quality");
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let mut started = false;
+    while std::time::Instant::now() < deadline {
+        ctx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(25));
+        started = ctx
+            .update_window(handle.into(), |view, _, cx| {
+                view.downcast::<PlayerView>()
+                    .map(|e| {
+                        let v = e.read(cx);
+                        v.overlay.is_none()
+                            && v.youtube_quality_choice == 1
+                            && v.media_label.as_deref() == Some("Vídeo de prueba")
+                            && v.frame.is_some()
+                    })
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false);
+        if started {
+            break;
+        }
+    }
+    assert!(started, "choosing a quality must start playback");
+
+    // Context menu → "Calidad de YouTube" (index 5) opens a flyout submenu
+    // next to the menu (the menu itself stays open).
+    let flyout = ctx
+        .update_window(handle.into(), |view, _, cx| {
+            let Ok(e) = view.downcast::<PlayerView>() else {
+                return false;
+            };
+            e.update(cx, |v, cx| {
+                v.open_menu(None, cx);
+                v.activate_menu_item(5, cx);
+                v.overlay == Some(Overlay::Menu) && v.submenu == Some(Submenu::Quality)
+            })
+        })
+        .expect("open quality submenu");
+    assert!(flyout, "quality entry must open the flyout submenu");
+    ctx.update_window(handle.into(), |_, _, _| {})
+        .expect("menu + flyout must render");
+    let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/tmp/ui-headless-quality-submenu.png");
+    ctx.capture_screenshot(handle.into())
+        .expect("failed to capture screenshot")
+        .save(&out)
+        .expect("failed to save screenshot");
+
+    // Pick the 4K entry from the flyout: closes everything and reloads.
+    let picked = ctx
+        .update_window(handle.into(), |view, _, cx| {
+            let Ok(e) = view.downcast::<PlayerView>() else {
+                return false;
+            };
+            e.update(cx, |v, cx| {
+                v.activate_submenu_item(Submenu::Quality, 0, cx);
+                v.overlay.is_none()
+                    && v.submenu.is_none()
+                    && v.youtube_quality_choice == 0
+            })
+        })
+        .expect("pick quality");
+    assert!(picked, "submenu selection must apply and close the menu");
+
+    // Wait for the loaded fixture's audio track so the quick audio menu has
+    // something to list.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut has_audio = false;
+    while std::time::Instant::now() < deadline {
+        ctx.run_until_parked();
+        has_audio = player.state().tracks_of(mpv_engine::TrackKind::Audio).count() >= 1;
+        if has_audio {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(has_audio, "fixture audio track not found");
+
+    let quick = ctx
+        .update_window(handle.into(), |view, _, cx| {
+            let Ok(e) = view.downcast::<PlayerView>() else {
+                return false;
+            };
+            e.update(cx, |v, cx| {
+                v.open_quick_submenu(Submenu::AudioTracks, cx);
+                let rows = v.submenu_rows(Submenu::AudioTracks);
+                v.overlay == Some(Overlay::Submenu(Submenu::AudioTracks))
+                    && rows.len() >= 2
+                    && rows[0].0 == "Ninguno"
+                    && rows[1].1
+            })
+        })
+        .expect("open quick audio menu");
+    assert!(quick, "audio quick submenu must list tracks");
+    ctx.update_window(handle.into(), |_, _, _| {})
+        .expect("quick submenu must render");
+    let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/tmp/ui-headless-audio-submenu.png");
+    ctx.capture_screenshot(handle.into())
+        .expect("failed to capture screenshot")
+        .save(&out)
+        .expect("failed to save screenshot");
+
+    // Choose "Ninguno": closes the popup and confirms with a toast.
+    let muted = ctx
+        .update_window(handle.into(), |view, _, cx| {
+            let Ok(e) = view.downcast::<PlayerView>() else {
+                return false;
+            };
+            e.update(cx, |v, cx| {
+                v.activate_submenu_item(Submenu::AudioTracks, 0, cx);
+                let toast = v.toast.as_ref().map(|(m, _)| m.clone()).unwrap_or_default();
+                v.overlay.is_none() && toast.contains("Pista de audio: Ninguno")
+            })
+        })
+        .expect("pick track");
+    assert!(muted, "selecting a track must close the popup with a toast");
+}
+
+/// Picture-in-picture: toggling opens a second window that receives the
+/// video frames; toggling again closes it. The engine render size is handed
+/// to the PiP window while it is active and restored afterwards.
+#[test]
+fn pip_window_opens_receives_frames_and_closes() {
+    let video = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/tmp/test-media/vivid.mp4");
+    if !video.exists() {
+        eprintln!("skipping: fixture {} missing", video.display());
+        return;
+    }
+
+    let (ui_tx, ui_rx) = futures::channel::mpsc::unbounded::<UiEvent>();
+    let engine_tx = ui_tx.clone();
+    let player = Player::new(
+        PlayerOptions {
+            audio: false,
+            ..Default::default()
+        },
+        move |ev| {
+            let _ = engine_tx.unbounded_send(UiEvent::Engine(ev));
+        },
+    );
+    let mut ctx = HeadlessAppContext::with_platform(
+        Arc::new(CosmicTextSystem::new("Noto Sans")),
+        Arc::new(()),
+        || Ok(Some(Box::new(WgpuHeadlessRenderer::new()?))),
+    );
+    let path = video.to_string_lossy().into_owned();
+    let player_ui = player.clone();
+    let view_tx = ui_tx.clone();
+    let handle = ctx
+        .open_window(size(px(960.0), px(540.0)), move |window, cx| {
+            cx.new(|cx| {
+                PlayerView::new(
+                    player_ui.clone(),
+                    view_tx.clone(),
+                    ui_rx,
+                    Some(path.clone()),
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("failed to open headless window");
+
+    // Wait for the first frame.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let mut has_frame = false;
+    while !has_frame && std::time::Instant::now() < deadline {
+        ctx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(25));
+        has_frame = ctx
+            .update_window(handle.into(), |view, _, cx| {
+                view.downcast::<PlayerView>()
+                    .map(|e| e.read(cx).frame.is_some())
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false);
+    }
+    assert!(has_frame, "no frame before opening PiP");
+
+    // Open PiP.
+    ctx.update_window(handle.into(), |view, _, cx| {
+        if let Ok(e) = view.downcast::<PlayerView>() {
+            e.update(cx, |v, cx| v.toggle_pip(cx));
+        }
+    })
+    .expect("toggle pip");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut pip_handle = None;
+    while std::time::Instant::now() < deadline && pip_handle.is_none() {
+        ctx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(20));
+        pip_handle = ctx
+            .update_window(handle.into(), |view, _, cx| {
+                view.downcast::<PlayerView>()
+                    .ok()
+                    .and_then(|e| e.read(cx).pip.as_ref().map(|p| p.handle.into()))
+            })
+            .ok()
+            .flatten();
+    }
+    let pip_handle: gpui::AnyWindowHandle = pip_handle.expect("PiP window did not open");
+
+    // The PiP view received the current frame and renders off-screen.
+    let pip_frame_ok = ctx
+        .update_window(pip_handle, |view, window, cx| {
+            let frame_present = view
+                .downcast::<crate::pip::PipView>()
+                .map(|e| e.read(cx).frame_present())
+                .unwrap_or(false);
+            let _ = (window, cx);
+            frame_present
+        })
+        .unwrap_or(false);
+    assert!(pip_frame_ok, "PiP view must receive the video frame");
+    ctx.update_window(pip_handle, |_, _, _| {})
+        .expect("PiP window must draw");
+    let img = ctx
+        .capture_screenshot(pip_handle)
+        .expect("PiP screenshot");
+    assert!(
+        img.width() > 0 && img.height() > 0,
+        "PiP screenshot empty: {}x{}",
+        img.width(),
+        img.height()
+    );
+    let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/tmp/ui-headless-pip.png");
+    img.save(&out).expect("save PiP screenshot");
+
+    // Frames keep flowing into the PiP view after the main window yields the
+    // render size to it.
+    std::thread::sleep(Duration::from_millis(300));
+    ctx.run_until_parked();
+    ctx.update_window(pip_handle, |_, _, _| {})
+        .expect("PiP redraw failed");
+
+    // Toggle again on the main window: PiP state is cleared.
+    ctx.update_window(handle.into(), |view, _, cx| {
+        if let Ok(e) = view.downcast::<PlayerView>() {
+            e.update(cx, |v, cx| v.toggle_pip(cx));
+        }
+    })
+    .expect("close pip");
+    let closed = ctx
+        .update_window(handle.into(), |view, _, cx| {
+            view.downcast::<PlayerView>()
+                .map(|e| e.read(cx).pip.is_none())
+                .unwrap_or(false)
+        })
+        .unwrap_or(false);
+    assert!(closed, "toggling PiP off must clear the PiP state");
 }
