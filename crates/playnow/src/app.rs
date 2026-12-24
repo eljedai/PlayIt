@@ -19,6 +19,8 @@ pub(crate) enum UiEvent {
     Engine(Event),
     Tick(Instant),
     Toast(String),
+    /// A path chosen by the native file chooser (portal/kdialog/zenity).
+    FilePicked(String),
 }
 
 /// Which modal (if any) is presented over the video.
@@ -28,7 +30,6 @@ pub(crate) enum Overlay {
     Help,
     Stats,
     Url,
-    FileBrowser,
     /// Context menu (right-click, menu button, Shift+F10).
     Menu,
 }
@@ -47,23 +48,6 @@ pub(crate) const MENU_ITEMS: [(&str, &str); 10] = [
     ("❓", "Ayuda"),
     ("🚪", "Salir"),
 ];
-
-/// State for the "open file" browser overlay.
-pub(crate) struct FileBrowser {
-    pub(crate) path: PathBuf,
-    pub(crate) entries: Vec<BrowserEntry>,
-    pub(crate) selected: usize,
-    /// When true, picking a file adds it as an external subtitle instead of
-    /// replacing the current media.
-    pub(crate) subtitle_mode: bool,
-}
-
-#[derive(Clone)]
-pub(crate) struct BrowserEntry {
-    pub(crate) name: String,
-    pub(crate) path: PathBuf,
-    pub(crate) is_dir: bool,
-}
 
 const CONTROLS_HIDE_AFTER: Duration = Duration::from_millis(2500);
 const TOAST_LIFETIME: Duration = Duration::from_millis(3000);
@@ -86,8 +70,6 @@ pub(crate) struct PlayerView {
 
     /// Scratch buffer for the URL / path dialog.
     pub(crate) url_buffer: String,
-    /// Present when the file browser overlay is open.
-    pub(crate) file_browser: Option<FileBrowser>,
 
     /// Last title pushed to the platform window (avoids redundant calls).
     last_title: String,
@@ -129,7 +111,6 @@ impl PlayerView {
             hide_controls_at: Instant::now() + CONTROLS_HIDE_AFTER,
             toast: None,
             url_buffer: String::new(),
-            file_browser: None,
             last_title: String::new(),
             aspect_index: 0,
             seeking: false,
@@ -167,10 +148,6 @@ impl PlayerView {
                     view.handle_url_keystroke(ev, cx);
                     true
                 }
-                Some(Overlay::FileBrowser) => {
-                    view.handle_file_browser_keystroke(ev, cx);
-                    true
-                }
                 Some(Overlay::Menu) => view.handle_menu_keystroke(ev, cx),
                 _ => false,
             });
@@ -196,6 +173,10 @@ impl PlayerView {
             UiEvent::Tick(now) => self.handle_tick(now, cx),
             UiEvent::Toast(msg) => {
                 self.toast = Some((msg, Instant::now()));
+                cx.notify();
+            }
+            UiEvent::FilePicked(path) => {
+                self.begin_load(&path);
                 cx.notify();
             }
         }
@@ -364,62 +345,20 @@ impl PlayerView {
         cx.notify();
     }
 
-    pub(crate) fn open_file_browser(&mut self, subtitle_mode: bool, cx: &mut Context<Self>) {
+    /// Opens the native file chooser (xdg-desktop-portal → kdialog → zenity)
+    /// on a helper thread; the picked path arrives as [`UiEvent::FilePicked`].
+    pub(crate) fn open_file_dialog(&mut self) {
         let start = self
             .state
             .path
             .as_deref()
             .map(PathBuf::from)
-            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-            .unwrap_or_else(|| {
-                std::env::var_os("HOME")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| PathBuf::from("/"))
-            });
-        let mut fb = FileBrowser {
-            path: start,
-            entries: Vec::new(),
-            selected: 0,
-            subtitle_mode,
-        };
-        Self::refresh_file_browser(&mut fb);
-        self.file_browser = Some(fb);
-        self.overlay = Some(Overlay::FileBrowser);
-        cx.notify();
-    }
-
-    fn refresh_file_browser(fb: &mut FileBrowser) {
-        let mut entries: Vec<BrowserEntry> = Vec::new();
-        if let Ok(rd) = std::fs::read_dir(&fb.path) {
-            for entry in rd.flatten() {
-                let path = entry.path();
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.starts_with('.') {
-                    continue;
-                }
-                let is_dir = path.is_dir();
-                let ok = is_dir || is_media_file(&path);
-                if ok {
-                    entries.push(BrowserEntry {
-                        name,
-                        path,
-                        is_dir,
-                    });
-                }
-            }
-        }
-        entries.sort_by(|a, b| {
-            b.is_dir
-                .cmp(&a.is_dir)
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-        });
-        fb.entries = entries;
-        fb.selected = 0;
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+        crate::native_dialog::open(self.ui_tx.clone(), start.as_deref());
     }
 
     pub(crate) fn close_overlay(&mut self, cx: &mut Context<Self>) {
         self.overlay = None;
-        self.file_browser = None;
         cx.notify();
     }
 
@@ -474,69 +413,6 @@ impl PlayerView {
                     }
                 }
             }
-        }
-    }
-
-    fn handle_file_browser_keystroke(&mut self, ev: &KeystrokeEvent, cx: &mut Context<Self>) {
-        let key = ev.keystroke.key.as_str();
-        let count = self.file_browser.as_ref().map(|fb| fb.entries.len()).unwrap_or(0);
-        match key {
-            "escape" => self.close_overlay(cx),
-            "up" => {
-                if let Some(fb) = &mut self.file_browser {
-                    if fb.selected > 0 {
-                        fb.selected -= 1;
-                    }
-                }
-                cx.notify();
-            }
-            "down" => {
-                if let Some(fb) = &mut self.file_browser {
-                    if fb.selected + 1 < count {
-                        fb.selected += 1;
-                    }
-                }
-                cx.notify();
-            }
-            "enter" => {
-                let entry = self
-                    .file_browser
-                    .as_ref()
-                    .and_then(|fb| fb.entries.get(fb.selected).cloned());
-                if let Some(entry) = entry {
-                    let subtitle_mode = self
-                        .file_browser
-                        .as_ref()
-                        .map(|fb| fb.subtitle_mode)
-                        .unwrap_or(false);
-                    if entry.is_dir {
-                        if let Some(fb) = &mut self.file_browser {
-                            fb.path = entry.path.clone();
-                            Self::refresh_file_browser(fb);
-                        }
-                        cx.notify();
-                    } else if subtitle_mode {
-                        self.player.raw_command(&["sub-add", &entry.path.to_string_lossy()]);
-                        self.set_toast(format!("Subtítulos añadidos: {}", entry.name));
-                        self.close_overlay(cx);
-                    } else {
-                        let path = entry.path.to_string_lossy().into_owned();
-                        self.close_overlay(cx);
-                        self.begin_load(&path);
-                    }
-                }
-            }
-            "backspace" => {
-                // Go up one directory.
-                if let Some(fb) = &mut self.file_browser {
-                    if let Some(parent) = fb.path.parent() {
-                        fb.path = parent.to_path_buf();
-                        Self::refresh_file_browser(fb);
-                    }
-                }
-                cx.notify();
-            }
-            _ => {}
         }
     }
 
@@ -595,7 +471,7 @@ impl PlayerView {
         match index {
             0 => {
                 self.close_overlay(cx);
-                self.open_file_browser(false, cx);
+                self.open_file_dialog();
             }
             1 => {
                 self.close_overlay(cx);
@@ -679,22 +555,6 @@ impl PlayerView {
             }
         }
     }
-}
-
-/// Whether a path looks like a media file worth listing.
-fn is_media_file(path: &std::path::Path) -> bool {
-    matches!(
-        path.extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase()),
-        Some(ext) if matches!(
-            ext.as_str(),
-            "mp4" | "mkv" | "avi" | "mov" | "webm" | "m4v" | "mpg" | "mpeg" | "wmv" | "flv"
-                | "ts" | "m2ts" | "3gp" | "ogv" | "mp3" | "aac" | "flac" | "ogg" | "oga" | "opus"
-                | "m4a" | "wav" | "wma" | "ape" | "alac" | "mka" | "srt" | "ass" | "ssa" | "vtt"
-                | "sub"
-        )
-    )
 }
 
 /// Wrap a rendered BGRA frame in a GPUI [`RenderImage`].
@@ -837,7 +697,8 @@ impl PlayerView {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &crate::OpenFile, _w, cx| {
-                this.open_file_browser(false, cx);
+                this.open_file_dialog();
+                cx.notify();
             }))
             .on_action(cx.listener(|this, _: &crate::OpenUrl, _w, cx| {
                 this.open_url_dialog(cx);

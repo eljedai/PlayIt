@@ -1,4 +1,4 @@
-//! Overlay panels (tracks, help, stats, URL dialog, file browser) and toasts.
+//! Overlay panels (tracks, help, stats, URL dialog, context menu) and toasts.
 //! Rendering lives here as `impl PlayerView` methods.
 
 use gpui::prelude::*;
@@ -15,7 +15,6 @@ impl PlayerView {
     ) -> AnyElement {
         match self.overlay {
             Some(Overlay::Url) => self.render_url_dialog(cx),
-            Some(Overlay::FileBrowser) => self.render_file_browser(cx),
             Some(Overlay::Tracks) => self.render_tracks(cx),
             Some(Overlay::Help) => self.render_help(cx),
             Some(Overlay::Stats) => self.render_stats(cx),
@@ -80,62 +79,6 @@ impl PlayerView {
                         .text_sm()
                         .text_color(rgb(0x9a9a9a))
                         .child("Acepta rutas locales, http(s), youtube.com/youtu.be y magnets/.torrent"),
-                ),
-        )
-    }
-
-    // -- File browser -------------------------------------------------------
-
-    fn render_file_browser(&self, _cx: &mut Context<Self>) -> AnyElement {
-        let Some(fb) = &self.file_browser else {
-            return div().into_any_element();
-        };
-
-        let mut rows: Vec<AnyElement> = Vec::with_capacity(fb.entries.len());
-        for (i, entry) in fb.entries.iter().enumerate() {
-            let selected = i == fb.selected;
-            let icon = if entry.is_dir { "📁" } else { "🎬" };
-            let name = if entry.is_dir {
-                format!("{}/", entry.name)
-            } else {
-                entry.name.clone()
-            };
-            rows.push(
-                div()
-                    .id(format!("fb-{i}"))
-                    .px_3()
-                    .py_1()
-                    .flex()
-                    .gap_2()
-                    .cursor_pointer()
-                    .when(selected, |d| d.bg(rgb(0x2d4a63)))
-                    .hover(|s| s.bg(rgb(0x333333)))
-                    .child(icon)
-                    .child(div().flex_1().child(name))
-                    .into_any_element(),
-            );
-        }
-
-        overlay_shell(
-            &fb.path.display().to_string(),
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(
-                    div()
-                        .id("fb-list")
-                        .max_h(px(360.0))
-                        .overflow_y_scroll()
-                        .flex()
-                        .flex_col()
-                        .children(rows),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(0x9a9a9a))
-                        .child("↑/↓ navegar · Enter abrir/carpeta · Backspace subir · Esc cancela"),
                 ),
         )
     }
@@ -370,7 +313,7 @@ impl PlayerView {
             ("F", "Pantalla completa"),
             ("S", "Captura (PNG)"),
             ("T", "Seleccionar pistas"),
-            ("O", "Abrir archivo"),
+            ("O", "Abrir archivo (explorador nativo)"),
             ("U", "Abrir URL / YouTube / torrent"),
             ("A", "Cambiar relación de aspecto"),
             ("+ / =", "Zoom +"),

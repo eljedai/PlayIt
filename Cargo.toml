@@ -8,6 +8,12 @@ license = "GPL-3.0-only"
 
 [workspace.dependencies]
 anyhow = "1"
+# ashpd 0.13 (not 0.14): oo7 — forced by gpui_platform_linux — enables
+# ashpd 0.14's `async-io` feature, which makes 0.14's `tokio` feature
+# impossible (compile_error). 0.13 matches what gpui_platform_linux itself
+# uses: async-io runtime, driven by smol.
+ashpd = { version = "0.13", default-features = false, features = ["file_chooser", "async-io"] }
+smol = "2"
 env_logger = "0.11"
 futures = "0.3"
 image = "0.25"

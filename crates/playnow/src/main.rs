@@ -7,6 +7,7 @@ mod app;
 mod controls;
 #[cfg(test)]
 mod headless_ui;
+mod native_dialog;
 mod overlays;
 mod snapshot;
 mod torrent;
@@ -91,7 +92,7 @@ fn main() {
                 .expect("failed to spawn ui-tick thread");
         }
 
-        // Global keymap. Modals (URL input, file browser, track list) capture
+        // Global keymap. Modals (URL input, track list, context menu) capture
         // keys first via a keystroke interceptor, so these only fire when no
         // modal is open.
         cx.bind_keys([

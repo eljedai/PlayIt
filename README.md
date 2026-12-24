@@ -30,8 +30,10 @@ zoom, relación de aspecto, YouTube y torrents.
 - **Ctrl+V** pega del portapapeles y abre la URL/magnet/ruta; también se
   puede **arrastrar y soltar** un archivo sobre la ventana para abrirlo, y la
   **rueda del ratón** ajusta el volumen.
-- **Overlays**: pistas, ayuda (atajos), estadísticas, abrir URL y navegador de
-  archivos.
+- **Overlays**: pistas, ayuda (atajos), estadísticas, abrir URL y menú
+  contextual.
+- **Abrir archivo** usa el explorador **nativo** del escritorio
+  (xdg-desktop-portal → kdialog → zenity).
 - **Toasts** de estado y título de ventana sincronizado con el medio.
 
 ## Atajos de teclado
@@ -50,7 +52,7 @@ zoom, relación de aspecto, YouTube y torrents.
 | `F`              | Pantalla completa               |
 | `S`              | Captura (PNG)                   |
 | `T`              | Seleccionar pistas              |
-| `O`              | Abrir archivo                   |
+| `O`              | Abrir archivo (explorador nativo) |
 | `U`              | Abrir URL / YouTube / torrent   |
 | `A`              | Cambiar relación de aspecto     |
 | `+` / `=` / `-`  | Zoom + / −                      |
@@ -118,7 +120,8 @@ crates/
     main.rs       entry point, keymap global, canal UI, ventana.
     app.rs        PlayerView: estado, eventos, overlays, acciones.
     controls.rs   barra de controles + seek bar.
-    overlays.rs   pistas / ayuda / stats / URL / navegador.
+    overlays.rs   pistas / ayuda / stats / URL / menú contextual.
+    native_dialog.rs selector de archivos nativo (portal → kdialog → zenity).
     youtube.rs    resolución de YouTube vía yt-dlp.
     torrent.rs    librqbit + servidor HTTP local (Range/206).
     snapshot.rs   captura PNG del frame actual.
