@@ -586,7 +586,6 @@ impl PlayerView {
             dirty = true;
         }
 
-        // Expire the toast.
         if let Some((_, at)) = self.toast {
             if now.duration_since(at) > TOAST_LIFETIME {
                 self.toast = None;
@@ -1294,7 +1293,6 @@ impl PlayerView {
                 match index - len {
                     0 => self.add_current_to_playlist(cx),
                     1 => {
-                        // Choose a file to append to the playlist.
                         self.submenu = None;
                         self.overlay = None;
                         let start = self
@@ -1860,10 +1858,8 @@ fn idle_image() -> Option<Arc<RenderImage>> {
 
 impl Render for PlayerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Keep the engine rendering at the current window resolution.
         self.sync_render_size(window);
 
-        // Keep the platform title in sync with the media name.
         let title = self.window_title();
         if title != self.last_title {
             window.set_window_title(&title);
@@ -1883,7 +1879,6 @@ impl Render for PlayerView {
             .bg(black())
             .overflow_hidden()
             .on_mouse_move(cx.listener(|this, _ev, _window, cx| this.activity(cx)))
-            // Right-click anywhere opens the context menu.
             .on_mouse_down(MouseButton::Right, cx.listener(|this, ev: &MouseDownEvent, _w, cx| {
                 this.open_menu(Some(ev.position), cx);
             }))
@@ -1929,7 +1924,6 @@ impl Render for PlayerView {
                     ScrollDelta::Lines(p) => p.y,
                 };
                 if dy != 0.0 {
-                    // Scroll up (negative dy) raises the volume.
                     this.player.volume_delta((-dy * 2.5) as f64);
                     this.activity(cx);
                     cx.notify();

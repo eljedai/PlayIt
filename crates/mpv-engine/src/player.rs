@@ -503,7 +503,6 @@ fn run_player(
             return;
         }
 
-        // Base configuration.
         set_opt(&ctx, "no-config", "yes");
         // The render API only works through the libmpv VO; auto-probing would
         // pick gpu-next/gpu (which create their own windows) and ignore our
@@ -562,7 +561,6 @@ fn run_player(
             return;
         }
 
-        // Observe properties.
         for (tag, name, format) in OBSERVED_PROPERTIES {
             let cname = to_c_str(name);
             let ret = mpv_observe_property(ctx, *tag, cname.as_ptr(), *format);

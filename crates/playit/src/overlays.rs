@@ -552,7 +552,6 @@ impl PlayerView {
         )
     }
 
-    /// "Continue from where you left / start over" dialog (kept terse).
     fn render_resume(&self, cx: &mut Context<Self>) -> AnyElement {
         let pos = self.resume_position.unwrap_or(0.0);
         let options = [
@@ -870,8 +869,6 @@ impl PlayerView {
             })
             .into_any_element()
     }
-
-    // -- Help ---------------------------------------------------------------
 
     // -- Stats --------------------------------------------------------------
 

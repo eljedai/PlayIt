@@ -110,7 +110,6 @@ impl PlayerView {
                             .rounded(px(2.5)),
                     )
                     .child(
-                        // Thumb
                         div()
                             .absolute()
                             .top(px(-3.5))
@@ -162,7 +161,6 @@ impl PlayerView {
             .bg(black().opacity(0.45))
             .border_t_1()
             .border_color(white().opacity(0.08))
-            // Left: elapsed / total time (+ speed badge when ≠ 1x).
             .child(
                 div()
                     .flex_1()
@@ -189,7 +187,6 @@ impl PlayerView {
                         )
                     }),
             )
-            // Center: −10 s, play/pause, +10 s — circles, as requested.
             .child(
                 div()
                     .flex()
@@ -234,7 +231,6 @@ impl PlayerView {
                         }),
                     )),
             )
-            // Right: mute, volume slider, context menu.
             .child(
                 div()
                     .flex_1()
@@ -368,7 +364,6 @@ impl PlayerView {
                             .rounded(px(2.0)),
                     )
                     .child(
-                        // Thumb
                         div()
                             .absolute()
                             .top(px(-3.0))

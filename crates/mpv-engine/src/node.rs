@@ -78,10 +78,8 @@ unsafe fn node_list_to_json(list: *mut mpv_node_list) -> Value {
     let items = std::slice::from_raw_parts(values, num as usize);
 
     if (*list).keys.is_null() {
-        // Array
         Value::Array(items.iter().map(|n| unsafe { n.to_json() }).collect())
     } else {
-        // Map
         let keys = std::slice::from_raw_parts((*list).keys, num as usize);
         let mut map = Map::new();
         for (i, node) in items.iter().enumerate() {

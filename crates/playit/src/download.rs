@@ -334,7 +334,7 @@ pub(crate) fn run_youtube_download_with_cancel(
                 &cancel,
             )
         }
-        // Unknown sizes (e.g. yt-dlp fallback): let ffmpeg read the URLs.
+        // Unknown sizes: let ffmpeg read the URLs.
         _ => run_ffmpeg_url_download(&stream, &part_path, &emit, &cancel),
     };
     if let Err(e) = result {
@@ -936,7 +936,6 @@ mod tests {
         assert_eq!(plan_chunks(10, 10), vec![(0, 9)]);
         assert_eq!(plan_chunks(25, 10), vec![(0, 9), (10, 19), (20, 24)]);
         assert_eq!(plan_chunks(20, 10), vec![(0, 9), (10, 19)]);
-        // The default chunk size covers a whole file with one range.
         assert_eq!(plan_chunks(3, CHUNK_SIZE), vec![(0, 2)]);
     }
 
