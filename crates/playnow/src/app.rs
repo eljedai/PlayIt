@@ -84,9 +84,6 @@ pub(crate) struct PlayerView {
     pub(crate) menu_pos: Option<Point<Pixels>>,
     /// Keyboard-highlighted entry of the context menu.
     pub(crate) menu_selected: usize,
-    /// First path of the in-flight file drag; [`FileDropEvent::Submit`] only
-    /// carries the position, so the paths observed on `Entered` are cached.
-    dropped_path: Option<PathBuf>,
 }
 
 impl PlayerView {
@@ -117,7 +114,6 @@ impl PlayerView {
             volume_dragging: false,
             menu_pos: None,
             menu_selected: 0,
-            dropped_path: None,
         };
 
         // Drive the UI from the engine/helper channel. The future is polled on
@@ -534,27 +530,6 @@ impl PlayerView {
         self.activity(cx);
         cx.notify();
     }
-
-    /// Handle a platform file drag: cache the paths on `Entered` (gpui's
-    /// `Submit` only carries the position) and load the first one on drop.
-    fn handle_file_drop(&mut self, ev: &FileDropEvent) {
-        match ev {
-            FileDropEvent::Entered { paths, .. } => {
-                self.dropped_path = paths.paths().first().cloned();
-            }
-            FileDropEvent::Submit { .. } => {
-                if let Some(path) = self.dropped_path.take() {
-                    let source = path.to_string_lossy().into_owned();
-                    self.begin_load(&source);
-                }
-            }
-            FileDropEvent::Exited | FileDropEvent::Ended | FileDropEvent::Pending { .. } => {
-                if matches!(ev, FileDropEvent::Exited | FileDropEvent::Ended) {
-                    self.dropped_path = None;
-                }
-            }
-        }
-    }
 }
 
 /// Wrap a rendered BGRA frame in a GPUI [`RenderImage`].
@@ -596,8 +571,23 @@ impl Render for PlayerView {
                 this.open_menu(Some(ev.position), cx);
             }))
             // Drag-and-drop: open the dropped file (or .torrent) directly.
-            .on_drop(cx.listener(|this, ev: &FileDropEvent, _w, _cx| {
-                this.handle_file_drop(ev);
+            // IMPORTANT: gpui translates external file drops into an internal
+            // drag whose value is `ExternalPaths` (see window.rs: Entered →
+            // active_drag, Submit → MouseUp). The `on_drop` listener fires
+            // only when its type parameter matches the dragged value's
+            // TypeId — a `&FileDropEvent` listener would never match and be
+            // silently skipped.
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _w, cx| {
+                log::info!("external drop: {} path(s)", paths.paths().len());
+                match paths.paths().first() {
+                    Some(path) => {
+                        let source = path.to_string_lossy().into_owned();
+                        this.begin_load(&source);
+                    }
+                    None => this.set_toast("El archivo arrastrado no es una ruta local".to_string()),
+                }
+                this.activity(cx);
+                cx.notify();
             }));
 
         // Mouse wheel adjusts the volume — except while a modal is open,

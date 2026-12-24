@@ -108,13 +108,13 @@ fn renders_player_ui_offscreen() {
     // Open the context menu over the video and capture it too, so the menu
     // layout is verified without needing synthetic mouse input.
     ctx.update_window(handle.into(), |view, _, cx| {
-        view.downcast::<PlayerView>().map(|e| {
+        if let Ok(e) = view.downcast::<PlayerView>() {
             e.update(cx, |v, cx| {
                 v.overlay = Some(crate::app::Overlay::Menu);
                 v.menu_selected = 2;
                 cx.notify();
-            })
-        })
+            });
+        }
     })
     .expect("failed to open the menu");
     ctx.update_window(handle.into(), |_, _, _| {})
@@ -144,5 +144,94 @@ fn renders_player_ui_offscreen() {
         (f32::from(fit.origin.x), f32::from(fit.size.width)),
         (120.0, 720.0),
         "Contain must pillar-box a 4:3 image in a 16:9 box"
+    );
+}
+
+/// Simulates a drag coming from the platform (Dolphin, …): gpui translates
+/// `Entered` into an internal drag whose value is `ExternalPaths`, and
+/// `Submit` into a MouseUp. The view's `on_drop::<ExternalPaths>` listener
+/// must fire and playback must start.
+///
+/// Regression test: the listener used to be typed `&FileDropEvent`, which
+/// never matched the dragged value's TypeId, so every external drop was
+/// silently ignored.
+#[test]
+fn external_file_drop_starts_playback() {
+    use gpui::{ExternalPaths, FileDropEvent, InputEvent as _, point};
+
+    let video = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/tmp/test-media/vivid.mp4");
+    if !video.exists() {
+        eprintln!("skipping: fixture {} not found", video.display());
+        return;
+    }
+
+    let (ui_tx, ui_rx) = futures::channel::mpsc::unbounded::<UiEvent>();
+    let engine_tx = ui_tx.clone();
+    let player = Player::new(
+        PlayerOptions {
+            audio: false,
+            ..Default::default()
+        },
+        move |ev| {
+            let _ = engine_tx.unbounded_send(UiEvent::Engine(ev));
+        },
+    );
+
+    let mut ctx = HeadlessAppContext::with_platform(
+        Arc::new(CosmicTextSystem::new("Noto Sans")),
+        Arc::new(()),
+        || Ok(Some(Box::new(WgpuHeadlessRenderer::new()?))),
+    );
+
+    let handle = ctx
+        .open_window(size(px(960.0), px(540.0)), move |window, cx| {
+            cx.new(|cx| PlayerView::new(player.clone(), ui_tx.clone(), ui_rx, None, window, cx))
+        })
+        .expect("failed to open headless window");
+
+    // Paint once so the root div's hitbox exists for the hover check.
+    ctx.update_window(handle.into(), |_, _, _| {})
+        .expect("failed to draw");
+
+    // The platform drag: enter with the path, then release over the window.
+    let position = point(px(480.0), px(270.0));
+    let paths = ExternalPaths([video.clone()].into_iter().collect());
+    ctx.update_window(handle.into(), |_, window, cx| {
+        window.dispatch_event(
+            FileDropEvent::Entered {
+                position,
+                paths: paths.clone(),
+            }
+            .to_platform_input(),
+            cx,
+        );
+    })
+    .expect("failed to dispatch Entered");
+    ctx.update_window(handle.into(), |_, window, cx| {
+        window.dispatch_event(FileDropEvent::Submit { position }.to_platform_input(), cx);
+    })
+    .expect("failed to dispatch Submit");
+
+    // The drop must have started a load: pump until a frame arrives.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let mut has_frame = false;
+    while std::time::Instant::now() < deadline {
+        ctx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(25));
+        has_frame = ctx
+            .update_window(handle.into(), |view, _, cx| {
+                view.downcast::<PlayerView>()
+                    .map(|e| e.read(cx).frame.is_some())
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false);
+        if has_frame {
+            break;
+        }
+    }
+    assert!(
+        has_frame,
+        "the external file drop did not start playback"
     );
 }
