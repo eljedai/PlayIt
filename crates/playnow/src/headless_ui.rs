@@ -127,6 +127,26 @@ fn renders_player_ui_offscreen() {
         .join("ui-headless-menu.png");
     menu_img.save(&menu_out).expect("failed to save screenshot");
 
+    // Aspect-ratio submenu capture (visual check of the selector).
+    ctx.update_window(handle.into(), |view, _, cx| {
+        if let Ok(e) = view.downcast::<PlayerView>() {
+            e.update(cx, |v, cx| {
+                v.open_aspect_menu(cx);
+                v.aspect_selected = 2;
+                cx.notify();
+            });
+        }
+    })
+    .expect("failed to open the aspect menu");
+    ctx.update_window(handle.into(), |_, _, _| {})
+        .expect("failed to draw");
+    let aspect_img = ctx
+        .capture_screenshot(handle.into())
+        .expect("failed to capture screenshot");
+    let aspect_out = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/tmp/ui-headless-aspect.png");
+    aspect_img.save(&aspect_out).expect("failed to save screenshot");
+
     // The letterbox math itself: a 4:3 image contained in a 16:9 box must be
     // pillar-boxed (720x540 centered). This pins the fit logic independently
     // of the (headless) rasterizer.
@@ -234,4 +254,238 @@ fn external_file_drop_starts_playback() {
         has_frame,
         "the external file drop did not start playback"
     );
+}
+
+/// Aspect-ratio submenu: opening it shows the selector, choosing an entry
+/// applies the override to mpv, and loading a new medium resets it to auto.
+#[test]
+fn aspect_choice_applies_to_engine_and_resets_on_new_load() {
+    use crate::app::{ASPECT_ITEMS, Overlay};
+
+    let (ui_tx, ui_rx) = futures::channel::mpsc::unbounded::<UiEvent>();
+    let engine_tx = ui_tx.clone();
+    let player = Player::new(
+        PlayerOptions {
+            audio: false,
+            ..Default::default()
+        },
+        move |ev| {
+            let _ = engine_tx.unbounded_send(UiEvent::Engine(ev));
+        },
+    );
+
+    let mut ctx = HeadlessAppContext::with_platform(
+        Arc::new(CosmicTextSystem::new("Noto Sans")),
+        Arc::new(()),
+        || Ok(Some(Box::new(WgpuHeadlessRenderer::new()?))),
+    );
+    let player_ui = player.clone();
+    let handle = ctx
+        .open_window(size(px(640.0), px(360.0)), move |window, cx| {
+            cx.new(|cx| PlayerView::new(player_ui.clone(), ui_tx.clone(), ui_rx, None, window, cx))
+        })
+        .expect("failed to open headless window");
+
+    let opened_and_chosen = ctx
+        .update_window(handle.into(), |view, _, cx| {
+            let Ok(e) = view.downcast::<PlayerView>() else {
+                return false;
+            };
+            e.update(cx, |v, cx| {
+                v.open_aspect_menu(cx);
+                let opened = v.overlay == Some(Overlay::Aspect);
+                v.choose_aspect(1, cx); // 16:9
+                opened
+                    && v.overlay.is_none()
+                    && v.aspect_choice == 1
+                    && ASPECT_ITEMS[1].1 == Some("16:9")
+            })
+        })
+        .expect("update_window failed");
+    assert!(
+        opened_and_chosen,
+        "aspect submenu must open and apply the chosen entry"
+    );
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut applied = false;
+    while std::time::Instant::now() < deadline {
+        ctx.run_until_parked();
+        applied = player
+            .state()
+            .aspect_override
+            .as_deref()
+            .and_then(|v| v.parse::<f64>().ok())
+            .is_some_and(|v| (v - 16.0 / 9.0).abs() < 0.001);
+        if applied {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        applied,
+        "engine never reported 16:9: {:?}",
+        player.state().aspect_override
+    );
+
+    // Loading a new medium must reset the choice to auto (the media's ratio).
+    let video = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/tmp/test-media/test.mp4");
+    if video.exists() {
+        let path = video.to_string_lossy().into_owned();
+        ctx.update_window(handle.into(), |view, _, cx| {
+            if let Ok(e) = view.downcast::<PlayerView>() {
+                e.update(cx, |v, _| v.begin_load(&path));
+            }
+        })
+        .expect("update_window failed");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut reset = false;
+        while std::time::Instant::now() < deadline {
+            ctx.run_until_parked();
+            reset = ctx
+                .update_window(handle.into(), |view, _, cx| {
+                    view.downcast::<PlayerView>()
+                        .map(|e| {
+                            let v = e.read(cx);
+                            v.aspect_choice == 0 && v.state.aspect_override.is_none()
+                        })
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false);
+            if reset {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            reset,
+            "loading new media must reset the aspect choice to auto"
+        );
+    }
+}
+
+/// Vertical and rotation-metadata videos must be shown upright, full height,
+/// with their own aspect ratio and centered (pillarboxed) in the window.
+#[test]
+fn vertical_and_rotated_videos_render_centered_with_black_bars() {
+    for (fixture, name) in [("vertical.mp4", "vertical"), ("rotated.mp4", "rotated")] {
+        let video = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp/test-media")
+            .join(fixture);
+        if !video.exists() {
+            eprintln!("skipping {name}: fixture {} missing", video.display());
+            continue;
+        }
+
+        let (ui_tx, ui_rx) = futures::channel::mpsc::unbounded::<UiEvent>();
+        let engine_tx = ui_tx.clone();
+        let player = Player::new(
+            PlayerOptions {
+                audio: false,
+                ..Default::default()
+            },
+            move |ev| {
+                let _ = engine_tx.unbounded_send(UiEvent::Engine(ev));
+            },
+        );
+        let mut ctx = HeadlessAppContext::with_platform(
+            Arc::new(CosmicTextSystem::new("Noto Sans")),
+            Arc::new(()),
+            || Ok(Some(Box::new(WgpuHeadlessRenderer::new()?))),
+        );
+        let path = video.to_string_lossy().into_owned();
+        let player_ui = player.clone();
+        let handle = ctx
+            .open_window(size(px(960.0), px(540.0)), move |window, cx| {
+                cx.new(|cx| {
+                    PlayerView::new(
+                        player_ui.clone(),
+                        ui_tx.clone(),
+                        ui_rx,
+                        Some(path.clone()),
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .expect("failed to open headless window");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let mut has_frame = false;
+        while !has_frame && std::time::Instant::now() < deadline {
+            ctx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(25));
+            has_frame = ctx
+                .update_window(handle.into(), |view, _, cx| {
+                    view.downcast::<PlayerView>()
+                        .map(|e| e.read(cx).frame.is_some())
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false);
+        }
+        assert!(has_frame, "{name}: no video frame reached the UI");
+
+        // Let the engine deliver a frame rendered at the window's resolution.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            ctx.run_until_parked();
+            let sized = ctx
+                .update_window(handle.into(), |view, _, cx| {
+                    view.downcast::<PlayerView>()
+                        .map(|e| {
+                            e.read(cx)
+                                .frame
+                                .as_ref()
+                                .map(|f| {
+                                    let s = f.size(0);
+                                    u32::from(s.width) == 1920 && u32::from(s.height) == 1080
+                                })
+                                .unwrap_or(false)
+                        })
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false);
+            if sized {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        ctx.update_window(handle.into(), |_, _, _| {})
+            .expect("failed to draw");
+        let img = ctx
+            .capture_screenshot(handle.into())
+            .expect("failed to capture screenshot");
+        assert_eq!((img.width(), img.height()), (1920, 1080));
+
+        // Sample the middle band (away from the toast at the top and the
+        // control bar at the bottom). A 9:16 portrait video fills the 1080 px
+        // height → 607.5 px wide, centered: x in [656, 1264).
+        let lit = |x0: u32, x1: u32| {
+            (200..800).any(|y| {
+                (x0..x1).any(|x| {
+                    let p = img.get_pixel(x, y);
+                    p[0] > 12 || p[1] > 12 || p[2] > 12
+                })
+            })
+        };
+        assert!(
+            !lit(0, 560),
+            "{name}: left region must be black pillarbox bar"
+        );
+        assert!(
+            !lit(1360, 1920),
+            "{name}: right region must be black pillarbox bar"
+        );
+        assert!(
+            lit(680, 1240),
+            "{name}: video content must be centered and non-black"
+        );
+
+        let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../../target/tmp/ui-headless-{name}.png"));
+        img.save(&out).expect("failed to save screenshot");
+    }
 }

@@ -37,6 +37,8 @@ pub(crate) enum Overlay {
     Url,
     /// Context menu (right-click, menu button, Shift+F10).
     Menu,
+    /// Submenu to choose the display aspect ratio.
+    Aspect,
 }
 
 /// Entries of the context menu: (icon, label). Order matters — the keyboard
@@ -56,7 +58,17 @@ pub(crate) const MENU_ITEMS: [(&str, &str); 10] = [
 
 const CONTROLS_HIDE_AFTER: Duration = Duration::from_millis(2500);
 const TOAST_LIFETIME: Duration = Duration::from_millis(3000);
-const ASPECTS: [&str; 6] = ["no", "16:9", "4:3", "1:1", "16:10", "2.35:1"];
+
+/// Entries of the aspect-ratio submenu: (label, value given to mpv).
+/// `None` = auto: honour the media's own aspect ratio (and rotation).
+pub(crate) const ASPECT_ITEMS: [(&str, Option<&str>); 6] = [
+    ("Auto (según el medio)", None),
+    ("16:9", Some("16:9")),
+    ("4:3", Some("4:3")),
+    ("1:1", Some("1:1")),
+    ("16:10", Some("16:10")),
+    ("2.35:1", Some("2.35:1")),
+];
 
 pub(crate) struct PlayerView {
     pub(crate) player: Arc<Player>,
@@ -78,8 +90,14 @@ pub(crate) struct PlayerView {
 
     /// Last title pushed to the platform window (avoids redundant calls).
     last_title: String,
-    /// Index into [`ASPECTS`] for the aspect-ratio cycle.
-    aspect_index: usize,
+    /// Selected entry of [`ASPECT_ITEMS`]; 0 = auto (the media's own ratio).
+    /// Reset on every new load.
+    pub(crate) aspect_choice: usize,
+    /// Keyboard-highlighted row while the aspect submenu is open.
+    pub(crate) aspect_selected: usize,
+    /// Last render size (physical pixels) sent to the engine; the video is
+    /// rendered at window resolution instead of native resolution.
+    render_size: (u32, u32),
     /// True while the user is dragging the seek bar.
     pub(crate) seeking: bool,
     /// True while the user is dragging the volume slider.
@@ -123,7 +141,9 @@ impl PlayerView {
             toast: None,
             url_buffer: String::new(),
             last_title: String::new(),
-            aspect_index: 0,
+            aspect_choice: 0,
+            aspect_selected: 0,
+            render_size: (0, 0),
             seeking: false,
             volume_dragging: false,
             menu_pos: None,
@@ -162,6 +182,7 @@ impl PlayerView {
                     true
                 }
                 Some(Overlay::Menu) => view.handle_menu_keystroke(ev, cx),
+                Some(Overlay::Aspect) => view.handle_aspect_keystroke(ev, cx),
                 _ => false,
             });
             if handled {
@@ -171,11 +192,28 @@ impl PlayerView {
         .detach();
 
         this.state = this.player.state();
+        // Render frames at window resolution from the very first frame.
+        this.sync_render_size(window);
         if let Some(src) = initial {
             this.begin_load(&src);
         }
         window.focus(&this.focus_handle, cx);
         this
+    }
+
+    /// Tells the engine to render frames at the window's physical pixel size
+    /// (only when it changed). mpv scales into that box, so a 4K source in a
+    /// 720p window costs ~9x less work than materializing native 4K frames.
+    fn sync_render_size(&mut self, window: &Window) {
+        let scale = window.scale_factor().max(0.01);
+        let viewport = window.viewport_size();
+        let w = (f32::from(viewport.width) * scale).round().max(1.0) as u32;
+        let h = (f32::from(viewport.height) * scale).round().max(1.0) as u32;
+        let size = (w, h);
+        if size != self.render_size {
+            self.render_size = size;
+            self.player.set_render_size(w, h);
+        }
     }
 
     // -- event handling ----------------------------------------------------
@@ -324,7 +362,7 @@ impl PlayerView {
 
     /// Start loading a source: a local file, a YouTube URL, a magnet link or a
     /// .torrent path. YouTube/torrent resolution happens on a helper thread.
-    fn begin_load(&mut self, source: &str) {
+    pub(crate) fn begin_load(&mut self, source: &str) {
         let source = source.trim();
         if source.is_empty() {
             return;
@@ -335,6 +373,10 @@ impl PlayerView {
         self.load_gen += 1;
         self.pending_audio = None;
         self.media_label = None;
+        // Aspect ratio starts at auto (the media's own ratio) for every load.
+        self.aspect_choice = 0;
+        self.aspect_selected = 0;
+        self.player.set_aspect(None);
 
         // Torrent: magnet link or a path to a .torrent file.
         if source.starts_with("magnet:") || source.ends_with(".torrent") {
@@ -405,13 +447,32 @@ impl PlayerView {
         cx.notify();
     }
 
-    pub(crate) fn cycle_aspect(&mut self, cx: &mut Context<Self>) {
-        self.aspect_index = (self.aspect_index + 1) % ASPECTS.len();
-        let aspect = ASPECTS[self.aspect_index];
-        self.player.set_aspect(if aspect == "no" { None } else { Some(aspect) });
-        let label = if aspect == "no" { "auto".to_string() } else { aspect.to_string() };
-        self.set_toast(format!("Relación de aspecto: {label}"));
+    /// Opens the aspect-ratio submenu with the current choice highlighted.
+    pub(crate) fn open_aspect_menu(&mut self, cx: &mut Context<Self>) {
+        self.aspect_selected = self.aspect_choice;
+        self.overlay = Some(Overlay::Aspect);
+        self.activity(cx);
         cx.notify();
+    }
+
+    /// Applies the aspect-ratio submenu entry at `index` and closes the
+    /// submenu. Index 0 is auto (the media's own ratio).
+    pub(crate) fn choose_aspect(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(&(label, value)) = ASPECT_ITEMS.get(index) else {
+            return;
+        };
+        self.aspect_choice = index;
+        self.aspect_selected = index;
+        self.player.set_aspect(value);
+        self.overlay = None;
+        self.set_toast(format!("Relación de aspecto: {label}"));
+        self.activity(cx);
+        cx.notify();
+    }
+
+    /// Label of the currently chosen aspect ratio (shown in stats).
+    pub(crate) fn aspect_label(&self) -> &'static str {
+        ASPECT_ITEMS[self.aspect_choice.min(ASPECT_ITEMS.len() - 1)].0
     }
 
     // -- modal keystroke handling -----------------------------------------
@@ -451,6 +512,36 @@ impl PlayerView {
                     }
                 }
             }
+        }
+    }
+
+    fn handle_aspect_keystroke(&mut self, ev: &KeystrokeEvent, cx: &mut Context<Self>) -> bool {
+        match ev.keystroke.key.as_str() {
+            "escape" => {
+                self.close_overlay(cx);
+                true
+            }
+            "up" => {
+                if self.aspect_selected > 0 {
+                    self.aspect_selected -= 1;
+                    cx.notify();
+                }
+                true
+            }
+            "down" => {
+                if self.aspect_selected + 1 < ASPECT_ITEMS.len() {
+                    self.aspect_selected += 1;
+                    cx.notify();
+                }
+                true
+            }
+            "enter" => {
+                let index = self.aspect_selected;
+                self.choose_aspect(index, cx);
+                true
+            }
+            // Anything else (e.g. Ctrl+V) falls through to the global keymap.
+            _ => false,
         }
     }
 
@@ -521,8 +612,7 @@ impl PlayerView {
                 cx.notify();
             }
             4 => {
-                self.close_overlay(cx);
-                self.cycle_aspect(cx);
+                self.open_aspect_menu(cx);
             }
             5 => {
                 self.close_overlay(cx);
@@ -588,6 +678,9 @@ fn frame_to_render_image(frame: &Arc<VideoFrame>) -> Option<Arc<RenderImage>> {
 
 impl Render for PlayerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Keep the engine rendering at the current window resolution.
+        self.sync_render_size(window);
+
         // Keep the platform title in sync with the media name.
         let title = self.window_title();
         if title != self.last_title {
@@ -735,8 +828,8 @@ impl PlayerView {
             .on_action(cx.listener(|this, _: &crate::OpenUrl, _w, cx| {
                 this.open_url_dialog(cx);
             }))
-            .on_action(cx.listener(|this, _: &crate::CycleAspect, _w, cx| {
-                this.cycle_aspect(cx);
+            .on_action(cx.listener(|this, _: &crate::ShowAspect, _w, cx| {
+                this.open_aspect_menu(cx);
             }))
             .on_action(cx.listener(|this, _: &crate::ZoomIn, _w, cx| {
                 this.player.zoom_delta(0.1);

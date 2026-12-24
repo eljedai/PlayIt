@@ -62,6 +62,39 @@ fn fixtures() -> &'static Path {
             .unwrap();
         }
 
+        // Portrait video, no rotation metadata (e.g. a vertical YouTube clip).
+        let vertical = dir.join("vertical.mp4");
+        if !vertical.exists() {
+            run_ffmpeg(&[
+                "-y",
+                "-f", "lavfi",
+                "-i", "testsrc2=size=180x320:rate=30:duration=2",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "10",
+                vertical.to_str().unwrap(),
+            ]);
+        }
+
+        // Landscape frame carrying a 90° display matrix (typical phone
+        // recording): mpv's software render backend never applies it.
+        let rotated = dir.join("rotated.mp4");
+        if !rotated.exists() {
+            let base = dir.join("rotated-base.mp4");
+            run_ffmpeg(&[
+                "-y",
+                "-f", "lavfi",
+                "-i", "testsrc2=size=320x180:rate=30:duration=2",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "10",
+                base.to_str().unwrap(),
+            ]);
+            run_ffmpeg(&[
+                "-y",
+                "-display_rotation", "90",
+                "-i", base.to_str().unwrap(),
+                "-c", "copy",
+                rotated.to_str().unwrap(),
+            ]);
+        }
+
         dir
     })
 }
@@ -220,6 +253,115 @@ fn test_load_renders_frames_with_correct_size() {
     let last = &frames[frames.len() - 1].data;
     assert_ne!(first, last, "frames did not change during playback");
 
+    h.player.shutdown();
+}
+
+#[test]
+fn test_render_size_scales_and_letterboxes() {
+    let h = Harness::new(test_options());
+    h.load_and_wait(&fixture("test.mp4")); // 320x240, 4:3
+
+    // Ask the engine to render into a 16:9 box: mpv must scale the frame and
+    // letterbox it (centered with black side bars).
+    h.player.set_render_size(320, 180);
+    h.wait(Duration::from_secs(5), |r, _| {
+        r.frames
+            .last()
+            .map(|f| (f.width, f.height) == (320, 180))
+            .unwrap_or(false)
+    });
+    let frames = h.rec.lock().unwrap().frames.clone();
+    let f = frames
+        .iter()
+        .rev()
+        .find(|f| (f.width, f.height) == (320, 180))
+        .expect("no 320x180 frame");
+    let px = |x: usize, y: usize| {
+        let o = (y * f.width as usize + x) * 4;
+        [f.data[o], f.data[o + 1], f.data[o + 2]]
+    };
+    // 4:3 content in 320x180 occupies 240x180 centered: x in [40, 280).
+    assert_eq!(px(2, 90), [0, 0, 0], "left pillarbox bar should be black");
+    assert_eq!(px(317, 90), [0, 0, 0], "right pillarbox bar should be black");
+    assert!(
+        (0..180).any(|y| (40..280).any(|x| px(x, y) != [0, 0, 0])),
+        "content area must not be black"
+    );
+    assert!(
+        f.data.chunks_exact(4).all(|p| p[3] == 255),
+        "alpha channel is not opaque"
+    );
+
+    // Back to native size.
+    h.player.set_render_size(0, 0);
+    h.wait(Duration::from_secs(5), |r, _| {
+        r.frames
+            .last()
+            .map(|f| (f.width, f.height) == (320, 240))
+            .unwrap_or(false)
+    });
+
+    h.player.shutdown();
+}
+
+#[test]
+fn test_rotated_video_is_delivered_upright() {
+    let h = Harness::new(test_options());
+    h.load_and_wait(&fixture("rotated.mp4"));
+
+    // Coded 320x180 with a 90° display matrix: the software render backend
+    // hands it over unrotated with rotate=90/270 and the engine must rotate
+    // the pixels, so frames arrive portrait (180x320) and upright.
+    h.wait(Duration::from_secs(10), |r, s| {
+        s.video_rotate % 180 == 90
+            && r.frames
+                .iter()
+                .any(|f| (f.width, f.height) == (180, 320))
+    });
+    let s = h.state();
+    assert_eq!((s.video_width, s.video_height), (320, 180));
+    assert!(
+        s.tracks_of(TrackKind::Video).count() >= 1,
+        "video track missing: {:?}",
+        s.tracks
+    );
+
+    // A render size is given in display orientation: the rotated output keeps
+    // exactly the requested box.
+    h.player.set_render_size(200, 300);
+    h.wait(Duration::from_secs(5), |r, _| {
+        r.frames
+            .last()
+            .map(|f| (f.width, f.height) == (200, 300))
+            .unwrap_or(false)
+    });
+
+    // The aspect override is inverted internally so the upright frame gets
+    // the chosen 16:9 (mpv sees 9:16 on the unrotated picture).
+    h.player.set_aspect(Some("16:9"));
+    h.wait(Duration::from_secs(5), |_, s| {
+        s.aspect_override
+            .as_deref()
+            .and_then(|v| v.parse::<f64>().ok())
+            .is_some_and(|v| (v - 9.0 / 16.0).abs() < 0.001)
+    });
+
+    h.player.shutdown();
+}
+
+#[test]
+fn test_vertical_video_keeps_portrait_frames() {
+    let h = Harness::new(test_options());
+    h.load_and_wait(&fixture("vertical.mp4"));
+
+    h.wait(Duration::from_secs(10), |r, s| {
+        s.video_width == 180
+            && s.video_height == 320
+            && r.frames
+                .iter()
+                .any(|f| (f.width, f.height) == (180, 320))
+    });
+    assert_eq!(h.state().video_rotate, 0);
     h.player.shutdown();
 }
 

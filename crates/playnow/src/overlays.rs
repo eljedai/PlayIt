@@ -5,7 +5,7 @@ use gpui::prelude::*;
 use gpui::*;
 use mpv_engine::{Track, TrackKind};
 
-use crate::app::{Overlay, PlayerView};
+use crate::app::{ASPECT_ITEMS, Overlay, PlayerView};
 
 impl PlayerView {
     pub(crate) fn render_overlay(
@@ -19,6 +19,7 @@ impl PlayerView {
             Some(Overlay::Help) => self.render_help(cx),
             Some(Overlay::Stats) => self.render_stats(cx),
             Some(Overlay::Menu) => self.render_menu(window, cx),
+            Some(Overlay::Aspect) => self.render_aspect_menu(cx),
             None => div().into_any_element(),
         }
     }
@@ -172,6 +173,71 @@ impl PlayerView {
             .into_any_element()
     }
 
+    // -- Aspect ratio submenu -------------------------------------------------
+
+    fn render_aspect_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(ASPECT_ITEMS.len());
+        for (i, (label, _)) in ASPECT_ITEMS.iter().enumerate() {
+            let highlighted = i == self.aspect_selected;
+            let current = i == self.aspect_choice;
+            rows.push(
+                div()
+                    .id(format!("aspect-item-{i}"))
+                    .px_3()
+                    .py_2()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .when(highlighted, |d| d.bg(white().opacity(0.16)))
+                    .hover(|s| s.bg(white().opacity(0.10)))
+                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        this.choose_aspect(i, cx);
+                    }))
+                    .on_mouse_move(cx.listener(move |this, _ev, _w, cx| {
+                        if this.aspect_selected != i {
+                            this.aspect_selected = i;
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        div()
+                            .w(px(18.0))
+                            .text_color(rgb(0x9ecbff))
+                            .child(if current { "●" } else { "" }),
+                    )
+                    .child(div().flex_1().child(*label))
+                    .into_any_element(),
+            );
+        }
+
+        overlay_shell(
+            "Relación de aspecto",
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(0x9a9a9a))
+                        .child(
+                            "Elige cómo encajar el vídeo en la ventana. \
+                             Auto respeta la relación propia del medio.",
+                        ),
+                )
+                .children(rows)
+                .child(
+                    div()
+                        .pt_2()
+                        .text_sm()
+                        .text_color(rgb(0x9a9a9a))
+                        .child("↑/↓ selecciona · Enter aplica · Esc cancela"),
+                ),
+        )
+    }
+
     // -- Tracks -------------------------------------------------------------
 
     fn render_tracks(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -315,7 +381,7 @@ impl PlayerView {
             ("T", "Seleccionar pistas"),
             ("O", "Abrir archivo (explorador nativo)"),
             ("U", "Abrir URL / YouTube / torrent"),
-            ("A", "Cambiar relación de aspecto"),
+            ("A", "Elegir relación de aspecto"),
             ("+ / =", "Zoom +"),
             ("-", "Zoom −"),
             (", / .", "Frame atrás / adelante"),
@@ -369,10 +435,7 @@ impl PlayerView {
             ("Velocidad", format!("{:.2}x", s.speed)),
             ("Volumen", format!("{:.0}{}%", s.volume, if s.mute { " (mudo)" } else { "" })),
             ("Zoom", format!("{:.2}", s.zoom)),
-            (
-                "Aspecto",
-                s.aspect_override.clone().unwrap_or_else(|| "auto".into()),
-            ),
+            ("Aspecto", self.aspect_label().to_string()),
             (
                 "Posición",
                 format!("{:.1}s", s.time_pos.unwrap_or(0.0)),

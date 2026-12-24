@@ -30,7 +30,8 @@ gpui::actions!([
     ShowTracks,
     OpenFile,
     OpenUrl,
-    CycleAspect,
+    /// Open the aspect-ratio submenu.
+    ShowAspect,
     ZoomIn,
     ZoomOut,
     FrameBack,
@@ -107,7 +108,7 @@ fn main() {
             KeyBinding::new("t", ShowTracks, None),
             KeyBinding::new("o", OpenFile, None),
             KeyBinding::new("u", OpenUrl, None),
-            KeyBinding::new("a", CycleAspect, None),
+            KeyBinding::new("a", ShowAspect, None),
             KeyBinding::new("+", ZoomIn, None),
             KeyBinding::new("=", ZoomIn, None),
             KeyBinding::new("-", ZoomOut, None),

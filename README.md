@@ -14,8 +14,14 @@ zoom, relación de aspecto, YouTube y torrents.
 - **Captura (snapshot)**: guarda el frame actual como PNG en
   `~/Pictures/PlayNow`.
 - **Frame a frame**: avance/retroceso cuadro a cuadro (pausa automática).
-- **Zoom por pasos** y **paneo**, más **ciclo de relación de aspecto**
-  (auto, 16:9, 4:3, 1:1, 16:10, 2.35:1).
+- **Zoom por pasos** y **paneo**, más **submenú de relación de aspecto**
+  (Auto —la del propio medio, por defecto—, 16:9, 4:3, 1:1, 16:10,
+  2.35:1).
+- **Vídeo vertical y rotado**: los frames se rotan según los metadatos de
+  orientación y se encajan centrados (pillarbox/letterbox) respetando su
+  relación de aspecto. El render se hace al tamaño de la ventana, no a la
+  resolución nativa del vídeo (un 4K en una ventana 720p mueve ~9 veces
+  menos píxeles), así que 4K/60 de YouTube o torrents van fluidos.
 - **Velocidad de reproducción** (0.1x pasos, reset a 1x).
 - **YouTube**: resuelve el stream sin `yt-dlp` (API InnerTube vía
   `innertube-rs`): vídeo y audio llegan como flujos separados y mpv los
@@ -56,7 +62,7 @@ zoom, relación de aspecto, YouTube y torrents.
 | `T`              | Seleccionar pistas              |
 | `O`              | Abrir archivo (explorador nativo) |
 | `U`              | Abrir URL / YouTube / torrent   |
-| `A`              | Cambiar relación de aspecto     |
+| `A`              | Elegir relación de aspecto (submenú) |
 | `+` / `=` / `-`  | Zoom + / −                      |
 | `,` / `.`        | Frame atrás / adelante          |
 | `[` / `]`        | Velocidad − / +                 |
@@ -104,8 +110,13 @@ motor real, rasteriza off-screen con el renderer wgpu y guarda un PNG en
 
 ## Limitaciones conocidas
 
-- El render es **software** (`vo=libmpv`, formato `bgr0`): en 4K/HEVC el uso de
-  CPU es mayor que con un renderizador GPU.
+- El render es **software** (`vo=libmpv`, formato `bgr0`) al tamaño de la
+  ventana (no al nativo): la decodificación sigue siendo por CPU, así que
+  en 4K/HEVC muy exigente el uso de CPU es mayor que con GPU y puede
+  saltarse algún frame; en 1080p/1440p va holgado.
+- La rotación por metadatos (vídeos de móvil) la aplica el motor al frame
+  renderizado porque el backend software de libmpv (mpv 0.42) no la
+  aplica; la orientación es correcta también con `Zoom` y aspecto.
 - YouTube se resuelve con la API InnerTube (cliente MWEB); si YouTube cambia
   algo, el respaldo es `yt-dlp` (no instalado por defecto).
 - El streaming de torrents sirve el **archivo mayor** del torrent (casi siempre

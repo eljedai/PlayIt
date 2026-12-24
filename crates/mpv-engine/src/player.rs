@@ -138,6 +138,10 @@ pub struct State {
     pub video_height: u32,
     pub zoom: f64,
     pub aspect_override: Option<String>,
+    /// Clockwise rotation (degrees, 0/90/180/270) mpv asks the video output
+    /// to apply to the incoming frames (`video-out-params/rotate`). The
+    /// software render backend never rotates, so the engine does it itself.
+    pub video_rotate: i32,
     pub tracks: Vec<Track>,
     /// True once a file finished loading and is playable.
     pub file_loaded: bool,
@@ -195,6 +199,8 @@ enum Command {
     SetZoom { zoom: f64 },
     /// `None` resets to "auto" (container aspect).
     SetAspect { aspect: Option<String> },
+    /// Output frame box in pixels; `(0, 0)` restores native resolution.
+    SetRenderSize { width: u32, height: u32 },
     SetProperty { name: String, value: String },
     /// Sets an mpv *option* (consumed at load time; CLI-only aliases like
     /// `audio-file` are rejected by mpv).
@@ -402,6 +408,16 @@ impl Player {
         });
     }
 
+    /// Sets the size (in pixels) of the rendered frames, normally the
+    /// window's physical size. mpv scales the video into that box (honouring
+    /// aspect ratio, zoom and the aspect override), so the engine resamples
+    /// straight from the decoded frame to display resolution instead of
+    /// materializing native-resolution frames (a 4K source rendered into a
+    /// 1280x720 window is ~9x less pixel work). `(0, 0)` restores native size.
+    pub fn set_render_size(&self, width: u32, height: u32) {
+        self.send(Command::SetRenderSize { width, height });
+    }
+
     /// Sets an arbitrary mpv property (string form).
     pub fn set_property(&self, name: &str, value: &str) {
         self.send(Command::SetProperty {
@@ -556,6 +572,8 @@ fn run_player(
         }
 
         let mut target: Option<RenderTarget> = None;
+        // Requested output box (window physical size); `None` = native.
+        let mut render_size: Option<(u32, u32)> = None;
         let mut running = true;
 
         while running {
@@ -569,6 +587,9 @@ fn run_player(
                     Command::Shutdown => {
                         running = false;
                         break;
+                    }
+                    Command::SetRenderSize { width, height } => {
+                        render_size = (width > 0 && height > 0).then_some((width, height));
                     }
                     ref c => handle_command(
                         ctx,
@@ -584,14 +605,26 @@ fn run_player(
 
             // 2. Render a new frame if the video output has one.
             if let Some((w, h)) = video_size(&state) {
-                if target.as_ref().map(|t| (t.width, t.height)) != Some((w, h)) {
-                    target = Some(RenderTarget::new(w, h));
+                let rotate = state.lock().unwrap().video_rotate.rem_euclid(360);
+                // The software renderer cannot rotate: when rotation metadata
+                // is set, mpv hands us the unrotated frame and expects the VO
+                // to rotate it. We render the raw orientation into a box with
+                // swapped dimensions and rotate the pixels in `render_frame`,
+                // which yields a frame that fits the requested box upright.
+                // Without an explicit render size the box is the video's own
+                // display size (post-rotation), so frames come out native.
+                let (dw, dh) = if rotate % 180 == 90 { (h, w) } else { (w, h) };
+                let (aw, ah) = render_size.unwrap_or((dw, dh));
+                let (tw, th) = if rotate % 180 == 90 { (ah, aw) } else { (aw, ah) };
+                if target.as_ref().map(|t| (t.width, t.height)) != Some((tw, th)) {
+                    target = Some(RenderTarget::new(tw, th));
                 }
                 let flags = mpv_render_context_update(render_ctx);
                 if flags & MPV_RENDER_UPDATE_FRAME != 0 {
                     render_frame(
                         render_ctx,
                         target.as_mut().unwrap(),
+                        rotate,
                         &last_frame,
                         &on_event,
                     );
@@ -712,7 +745,15 @@ fn video_size(state: &Mutex<State>) -> Option<(u32, u32)> {
         .then_some((s.video_width, s.video_height))
 }
 
-/// Discovers the video resolution, preferring the native coded size.
+/// Discovers the video dimensions and rotation seen by the video output.
+///
+/// `video-out-params` is what the VO (and therefore the render context)
+/// actually receives, after mpv's filters. The software render backend never
+/// rotates: libmpv advertises `VO_CAP_ROTATE90`, so mpv's autorotate filter
+/// stays disabled and hands the frames over unrotated with `rotate` set to
+/// the value the VO should apply. The engine applies it itself, so it also
+/// has to know the pre-rotation display size (`dw`/`dh`, which already
+/// account for pixel aspect ratio and container crop).
 unsafe fn update_video_size(ctx: *mut mpv_handle, state: &Mutex<State>, native: bool) {
     if !native {
         let mut s = state.lock().unwrap();
@@ -722,7 +763,7 @@ unsafe fn update_video_size(ctx: *mut mpv_handle, state: &Mutex<State>, native: 
         }
         return;
     }
-    let Some(json) = get_property_json(ctx, "video-params") else {
+    let Some(json) = get_property_json(ctx, "video-out-params") else {
         return;
     };
     // The node uses different key names across mpv versions; be lenient.
@@ -736,17 +777,23 @@ unsafe fn update_video_size(ctx: *mut mpv_handle, state: &Mutex<State>, native: 
         }
         None
     };
-    let w = pick(&["w", "dw", "width"]);
-    let h = pick(&["h", "dh", "height"]);
+    let w = pick(&["dw", "w", "width"]);
+    let h = pick(&["dh", "h", "height"]);
+    let rotate = json
+        .get("rotate")
+        .and_then(|v| v.as_i64())
+        .map(|r| (r % 360 + 360) % 360)
+        .unwrap_or(0) as i32;
     if let (Some(w), Some(h)) = (w, h) {
         let mut s = state.lock().unwrap();
-        if (s.video_width, s.video_height) != (w, h) {
+        if (s.video_width, s.video_height, s.video_rotate) != (w, h, rotate) {
             s.video_width = w;
             s.video_height = h;
-            log::info!("video size: {w}x{h}");
+            s.video_rotate = rotate;
+            log::info!("video size: {w}x{h} rot={rotate}");
         }
     } else {
-        log::warn!("could not parse video-params: {json}");
+        log::warn!("could not parse video-out-params: {json}");
     }
 }
 
@@ -890,18 +937,32 @@ unsafe fn handle_command(
             set_prop_double(ctx, "video-zoom", *zoom);
         }
         Command::SetAspect { aspect } => {
-            let value = aspect.as_deref().unwrap_or("no");
+            // While the engine rotates the frames (see the player loop), mpv
+            // applies the override to the unrotated picture; invert the ratio
+            // so the upright result gets the ratio the user picked.
+            let rotated = state.lock().unwrap().video_rotate.rem_euclid(180) == 90;
+            let value = match aspect.as_deref() {
+                Some(v) if rotated => v
+                    .split_once(':')
+                    .map(|(a, b)| format!("{b}:{a}"))
+                    .unwrap_or_else(|| v.to_string()),
+                Some(v) => v.to_string(),
+                None => "no".to_string(),
+            };
             let cname = to_c_str("video-aspect-override");
-            let cvalue = to_c_str(value);
+            let cvalue = to_c_str(&value);
             let ret = mpv_set_property_string(ctx, cname.as_ptr(), cvalue.as_ptr());
             if ret < 0 {
                 log::warn!("video-aspect-override not settable as property ({})", error_string(ret));
                 // Fall back to the `set` command.
                 run_command(
                     ctx,
-                    &["set", "video-aspect-override", value],
+                    &["set", "video-aspect-override", &value],
                 );
             }
+        }
+        Command::SetRenderSize { .. } => {
+            // Handled by the player loop itself (the target is allocated there).
         }
         Command::SetProperty { name, value } => {
             let cname = to_c_str(name);
@@ -997,9 +1058,91 @@ fn format_number(v: f64) -> String {
         .to_string()
 }
 
+/// Copy a padded BGRA source buffer into a tightly packed BGRA destination,
+/// rotating clockwise by `rotate` degrees and forcing alpha to 255 (mpv's
+/// `bgr0` leaves it undefined). The caller sizes `dst` to the rotated frame:
+/// `sw`/`sh` for 0/180 and swapped for 90/270.
+fn copy_rotated_bgra(
+    src: &[u8],
+    sw: usize,
+    sh: usize,
+    stride: usize,
+    dst: &mut [u8],
+    rotate: i32,
+) {
+    #[inline(always)]
+    fn put(dst: &mut [u8], o: usize, src: &[u8], i: usize) {
+        dst[o] = src[i];
+        dst[o + 1] = src[i + 1];
+        dst[o + 2] = src[i + 2];
+        dst[o + 3] = 0xFF;
+    }
+
+    // Tile the source for quarter turns: both the source row reads and the
+    // destination writes stay cache-friendly instead of striding through a
+    // whole column.
+    const TILE: usize = 32;
+
+    match rotate.rem_euclid(360) {
+        90 => {
+            // (sx, sy) -> (sh - 1 - sy, sx); destination is sh wide.
+            for sy0 in (0..sh).step_by(TILE) {
+                for sx0 in (0..sw).step_by(TILE) {
+                    for sy in sy0..(sy0 + TILE).min(sh) {
+                        let srow = sy * stride;
+                        let dx = sh - 1 - sy;
+                        for sx in sx0..(sx0 + TILE).min(sw) {
+                            let o = (sx * sh + dx) * 4;
+                            put(dst, o, src, srow + sx * 4);
+                        }
+                    }
+                }
+            }
+        }
+        180 => {
+            // (sx, sy) -> (sw - 1 - sx, sh - 1 - sy).
+            for sy in 0..sh {
+                let srow = sy * stride;
+                let drow = (sh - 1 - sy) * sw * 4;
+                for sx in 0..sw {
+                    put(dst, drow + (sw - 1 - sx) * 4, src, srow + sx * 4);
+                }
+            }
+        }
+        270 => {
+            // (sx, sy) -> (sy, sw - 1 - sx); destination is sh wide.
+            for sy0 in (0..sh).step_by(TILE) {
+                for sx0 in (0..sw).step_by(TILE) {
+                    for sy in sy0..(sy0 + TILE).min(sh) {
+                        let srow = sy * stride;
+                        let dx = sy;
+                        for sx in sx0..(sx0 + TILE).min(sw) {
+                            let dy = sw - 1 - sx;
+                            let o = (dy * sh + dx) * 4;
+                            put(dst, o, src, srow + sx * 4);
+                        }
+                    }
+                }
+            }
+        }
+        _ => {
+            // 0°, or an arbitrary angle mpv already applied in its filter
+            // chain (then the frame is upright with rotate == 0).
+            for sy in 0..sh {
+                let srow = sy * stride;
+                let drow = sy * sw * 4;
+                for sx in 0..sw {
+                    put(dst, drow + sx * 4, src, srow + sx * 4);
+                }
+            }
+        }
+    }
+}
+
 unsafe fn render_frame(
     render_ctx: *mut mpv_render_context,
     target: &mut RenderTarget,
+    rotate: i32,
     last_frame: &Mutex<Option<Arc<VideoFrame>>>,
     on_event: &Arc<dyn Fn(Event) + Send>,
 ) {
@@ -1037,20 +1180,27 @@ unsafe fn render_frame(
         return;
     }
 
-    // Compact the (possibly padded) render buffer into a tight BGRA buffer
-    // and make sure alpha is opaque (mpv's "bgr0" leaves it undefined).
-    let row_bytes = (w as usize) * 4;
-    let mut out = vec![0u8; row_bytes * h as usize];
-    for row in 0..h as usize {
-        let src = &target.buffer[row * target.stride..row * target.stride + row_bytes];
-        let dst = &mut out[row * row_bytes..(row + 1) * row_bytes];
-        dst.copy_from_slice(src);
-        dst.chunks_exact_mut(4).for_each(|px| px[3] = 255);
-    }
+    // Compact the (possibly padded) render buffer into a tight BGRA buffer,
+    // rotate it upright when mpv delegated rotation to the VO and make sure
+    // alpha is opaque.
+    let (out_w, out_h) = if rotate % 180 == 90 {
+        (h, w)
+    } else {
+        (w, h)
+    };
+    let mut out = vec![0u8; out_w as usize * out_h as usize * 4];
+    copy_rotated_bgra(
+        &target.buffer,
+        w as usize,
+        h as usize,
+        target.stride,
+        &mut out,
+        rotate,
+    );
 
     let frame = Arc::new(VideoFrame {
-        width: w,
-        height: h,
+        width: out_w,
+        height: out_h,
         data: out,
     });
     *last_frame.lock().unwrap() = Some(Arc::clone(&frame));
@@ -1210,3 +1360,91 @@ fn parse_track_list(json: &Value) -> Vec<Track> {
 
 // mpv_end_file_reason constants (mirror client.h).
 const MPV_END_FILE_REASON_EOF: i32 = 0;
+
+#[cfg(test)]
+mod tests {
+    use super::copy_rotated_bgra;
+
+    /// 2x3 source with a padded stride. Pixel (x, y) stores B=x, G=y on
+    /// purpose (alpha starts as 0 so we can check it gets forced opaque).
+    fn source() -> (Vec<u8>, usize) {
+        let (sw, sh) = (2usize, 3usize);
+        let stride = sw * 4 + 12; // non-zero row padding
+        let mut buf = vec![0xAAu8; stride * sh];
+        for y in 0..sh {
+            for x in 0..sw {
+                let o = y * stride + x * 4;
+                buf[o] = x as u8;
+                buf[o + 1] = y as u8;
+                buf[o + 2] = 7;
+                buf[o + 3] = 0;
+            }
+        }
+        (buf, stride)
+    }
+
+    fn pixel(dst: &[u8], w: usize, x: usize, y: usize) -> [u8; 4] {
+        let o = (y * w + x) * 4;
+        [dst[o], dst[o + 1], dst[o + 2], dst[o + 3]]
+    }
+
+    #[test]
+    fn rotation_zero_compacts_stride_and_sets_alpha() {
+        let (src, stride) = source();
+        let mut dst = vec![0u8; 2 * 3 * 4];
+        copy_rotated_bgra(&src, 2, 3, stride, &mut dst, 0);
+        for y in 0..3 {
+            for x in 0..2 {
+                assert_eq!(pixel(&dst, 2, x, y), [x as u8, y as u8, 7, 255]);
+            }
+        }
+    }
+
+    #[test]
+    fn rotation_90_is_clockwise() {
+        let (src, stride) = source();
+        // Clockwise 90: source 2x3 -> output 3x2, top-left moves top-right.
+        let mut dst = vec![0u8; 3 * 2 * 4];
+        copy_rotated_bgra(&src, 2, 3, stride, &mut dst, 90);
+        for y in 0..2 {
+            for x in 0..3 {
+                // dst(x, y) comes from src(y, sh-1-x).
+                assert_eq!(
+                    pixel(&dst, 3, x, y),
+                    [y as u8, (3 - 1 - x) as u8, 7, 255]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rotation_180_flips_both_axes() {
+        let (src, stride) = source();
+        let mut dst = vec![0u8; 2 * 3 * 4];
+        copy_rotated_bgra(&src, 2, 3, stride, &mut dst, 180);
+        for y in 0..3 {
+            for x in 0..2 {
+                assert_eq!(
+                    pixel(&dst, 2, x, y),
+                    [(2 - 1 - x) as u8, (3 - 1 - y) as u8, 7, 255]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rotation_270_is_counter_clockwise() {
+        let (src, stride) = source();
+        let mut dst = vec![0u8; 3 * 2 * 4];
+        copy_rotated_bgra(&src, 2, 3, stride, &mut dst, 270);
+        for y in 0..2 {
+            for x in 0..3 {
+                // dst(x, y) comes from src(sw-1-y, x).
+                assert_eq!(
+                    pixel(&dst, 3, x, y),
+                    [(2 - 1 - y) as u8, x as u8, 7, 255]
+                );
+            }
+        }
+    }
+}
