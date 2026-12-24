@@ -25,6 +25,7 @@ innertube-rs.workspace = true
 libc.workspace = true
 log.workspace = true
 mpv-engine = { path = "../mpv-engine" }
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 smallvec.workspace = true

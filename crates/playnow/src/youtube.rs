@@ -33,6 +33,10 @@ pub(crate) struct YoutubeStream {
     pub(crate) title: Option<String>,
     /// Duration in seconds, when known (drives download progress).
     pub(crate) duration: Option<f64>,
+    /// `Content-Length` of the video stream, when known (parallel download).
+    pub(crate) video_size: Option<u64>,
+    /// `Content-Length` of the audio stream, when known.
+    pub(crate) audio_size: Option<u64>,
 }
 
 /// True for youtube.com / youtu.be links (watch, shorts, embed, …).
@@ -145,6 +149,13 @@ async fn resolve_innertube(url: &str) -> Result<YoutubeStream> {
     let (video, audio) = pick_streams(formats).context("sin flujo de video para este vídeo")?;
     let video = video.clone();
     let audio = audio.cloned();
+    let size_of = |f: Option<&StreamingFormat>| -> Option<u64> {
+        f.and_then(|f| f.content_length.as_deref())
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|n| *n > 0)
+    };
+    let video_size = size_of(Some(&video));
+    let audio_size = size_of(audio.as_ref());
 
     let duration = info
         .video_details
@@ -173,6 +184,8 @@ async fn resolve_innertube(url: &str) -> Result<YoutubeStream> {
         audio_url,
         title,
         duration,
+        video_size,
+        audio_size,
     })
 }
 
@@ -250,6 +263,8 @@ fn resolve_ytdlp(url: &str) -> Result<YoutubeStream> {
         audio_url: None,
         title,
         duration: None,
+        video_size: None,
+        audio_size: None,
     })
 }
 

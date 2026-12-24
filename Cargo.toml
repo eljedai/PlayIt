@@ -19,6 +19,9 @@ futures = "0.3"
 image = "0.25"
 # YouTube resolution without yt-dlp (InnerTube API client).
 innertube-rs = "0.14"
+# Parallel ranged download of YouTube streams (already in the tree via
+# innertube-rs; same rustls backend and version).
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
 libc = "0.2"
 log = "0.4"
 serde = { version = "1", features = ["derive"] }
