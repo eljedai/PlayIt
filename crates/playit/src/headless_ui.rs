@@ -1854,3 +1854,306 @@ fn about_dialog_shows_app_info() {
         .save(&out)
         .expect("save");
 }
+
+/// Context-menu submenus open and switch on mouse hover (no click needed):
+/// hovering an item with a submenu shows it, hovering another submenu item
+/// switches, and hovering an item without one closes the flyout.
+#[test]
+fn menu_hover_switches_submenus() {
+    use crate::app::{Overlay, Submenu};
+    use crate::youtube::{YoutubeProbe, YoutubeQuality};
+
+    let (ui_tx, ui_rx) = futures::channel::mpsc::unbounded::<UiEvent>();
+    let engine_tx = ui_tx.clone();
+    let player = Player::new(
+        PlayerOptions {
+            audio: false,
+            ..Default::default()
+        },
+        move |ev| {
+            let _ = engine_tx.unbounded_send(UiEvent::Engine(ev));
+        },
+    );
+    let mut ctx = HeadlessAppContext::with_platform(
+        Arc::new(CosmicTextSystem::new("Noto Sans")),
+        Arc::new(()),
+        || Ok(Some(Box::new(WgpuHeadlessRenderer::new()?))),
+    );
+    let player_ui = player.clone();
+    let view_tx = ui_tx.clone();
+    let handle = ctx
+        .open_window(size(px(960.0), px(540.0)), move |window, cx| {
+            cx.new(|cx| PlayerView::new(player_ui.clone(), view_tx.clone(), ui_rx, None, window, cx))
+        })
+        .expect("failed to open headless window");
+
+    let ok = ctx
+        .update_window(handle.into(), |view, _, cx| {
+            let Ok(e) = view.downcast::<PlayerView>() else {
+                return false;
+            };
+            e.update(cx, |v, cx| {
+                v.open_menu(None, cx);
+                // Hover Audio → submenu appears, no click.
+                v.hover_menu_item(2, cx);
+                if !(v.overlay == Some(Overlay::Menu)
+                    && v.submenu == Some(Submenu::AudioTracks)
+                    && v.menu_selected == 2)
+                {
+                    return false;
+                }
+                // Selecting a row inside the submenu, then re-hovering the
+                // same parent row must not reset the submenu selection.
+                v.submenu_selected = 1;
+                v.hover_menu_item(2, cx);
+                if v.submenu_selected != 1 {
+                    return false;
+                }
+                // Hover Subtítulos → switches submenu.
+                v.hover_menu_item(3, cx);
+                if v.submenu != Some(Submenu::Subtitles) {
+                    return false;
+                }
+                // Hover an item without submenu → flyout closes.
+                v.hover_menu_item(9, cx);
+                if v.submenu.is_some() || v.menu_selected != 9 {
+                    return false;
+                }
+                // Aspecto, Zoom, Playlist, Shortcuts switch on hover too.
+                for (idx, kind) in [
+                    (4, Submenu::Aspect),
+                    (6, Submenu::Playlist),
+                    (7, Submenu::Zoom),
+                    (8, Submenu::Shortcuts),
+                ] {
+                    v.hover_menu_item(idx, cx);
+                    if v.submenu != Some(kind) {
+                        return false;
+                    }
+                }
+                // Calidad de YouTube needs a probe; without one it shows no
+                // submenu.
+                v.hover_menu_item(5, cx);
+                if v.submenu.is_some() {
+                    return false;
+                }
+                v.youtube_probe = Some(YoutubeProbe {
+                    title: Some("Vídeo".into()),
+                    duration: None,
+                    audio_url: None,
+                    audio_size: None,
+                    qualities: vec![YoutubeQuality {
+                        label: "720p".into(),
+                        url: "/tmp/x".into(),
+                        size: None,
+                    }],
+                });
+                v.hover_menu_item(5, cx);
+                v.submenu == Some(Submenu::Quality) && v.menu_selected == 5
+            })
+        })
+        .expect("hover test");
+    assert!(ok, "hovering menu items must open/switch/close submenus");
+    ctx.update_window(handle.into(), |_, _, _| {})
+        .expect("hovered submenu must render");
+}
+
+/// A fetched remote playlist event imports the entries and starts playing
+/// the first one (and stale generations are ignored).
+#[test]
+fn remote_playlist_event_imports_and_plays_first() {
+    use crate::playlist::PlaylistEntry;
+
+    let media_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/tmp/test-media");
+    let first = media_dir.join("test.mp4");
+    let second = media_dir.join("multi.mkv");
+    if !first.exists() || !second.exists() {
+        eprintln!("skipping: playlist fixtures missing");
+        return;
+    }
+    let first_s = first.to_string_lossy().into_owned();
+
+    let (ui_tx, ui_rx) = futures::channel::mpsc::unbounded::<UiEvent>();
+    let engine_tx = ui_tx.clone();
+    let player = Player::new(
+        PlayerOptions {
+            audio: false,
+            ..Default::default()
+        },
+        move |ev| {
+            let _ = engine_tx.unbounded_send(UiEvent::Engine(ev));
+        },
+    );
+    let mut ctx = HeadlessAppContext::with_platform(
+        Arc::new(CosmicTextSystem::new("Noto Sans")),
+        Arc::new(()),
+        || Ok(Some(Box::new(WgpuHeadlessRenderer::new()?))),
+    );
+    let player_ui = player.clone();
+    let view_tx = ui_tx.clone();
+    let handle = ctx
+        .open_window(size(px(960.0), px(540.0)), move |window, cx| {
+            cx.new(|cx| PlayerView::new(player_ui.clone(), view_tx.clone(), ui_rx, None, window, cx))
+        })
+        .expect("failed to open headless window");
+
+    let entries = vec![
+        PlaylistEntry::new(first_s.clone(), Some("Primero".into())),
+        PlaylistEntry::new(second.to_string_lossy().into_owned(), Some("Segundo".into())),
+    ];
+    let entries_for_event = entries.clone();
+    ui_tx
+        .unbounded_send(UiEvent::PlaylistFetched(
+            0,
+            "http://example.invalid/list.m3u".into(),
+            Ok(Some(entries_for_event)),
+        ))
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let mut imported = false;
+    while std::time::Instant::now() < deadline {
+        ctx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(25));
+        imported = ctx
+            .update_window(handle.into(), |view, _, cx| {
+                view.downcast::<PlayerView>()
+                    .map(|e| {
+                        let v = e.read(cx);
+                        v.playlist.len() == 2
+                            && v.playlist_index == Some(0)
+                            && v.playlist[0].title.as_deref() == Some("Primero")
+                            && v.state.path.as_deref().is_some_and(|p| p.ends_with("test.mp4"))
+                    })
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false);
+        if imported {
+            break;
+        }
+    }
+    assert!(
+        imported,
+        "PlaylistFetched must import the entries and start the first one"
+    );
+    let _ = entries;
+}
+
+/// Long playlists (e.g. IPTV M3U lists) show a sliding window of entries in
+/// the playlist submenu around the highlighted row, with indicators, while
+/// the entries keep their real indices for selection.
+#[test]
+fn large_playlist_submenu_scrolls_window() {
+    use crate::app::{Overlay, Submenu};
+    use crate::playlist::PlaylistEntry;
+
+    let (ui_tx, ui_rx) = futures::channel::mpsc::unbounded::<UiEvent>();
+    let engine_tx = ui_tx.clone();
+    let player = Player::new(
+        PlayerOptions {
+            audio: false,
+            ..Default::default()
+        },
+        move |ev| {
+            let _ = engine_tx.unbounded_send(UiEvent::Engine(ev));
+        },
+    );
+    let mut ctx = HeadlessAppContext::with_platform(
+        Arc::new(CosmicTextSystem::new("Noto Sans")),
+        Arc::new(()),
+        || Ok(Some(Box::new(WgpuHeadlessRenderer::new()?))),
+    );
+    let player_ui = player.clone();
+    let view_tx = ui_tx.clone();
+    let handle = ctx
+        .open_window(size(px(960.0), px(540.0)), move |window, cx| {
+            cx.new(|cx| PlayerView::new(player_ui.clone(), view_tx.clone(), ui_rx, None, window, cx))
+        })
+        .expect("failed to open headless window");
+
+    let prepared = ctx
+        .update_window(handle.into(), |view, _, cx| {
+            let Ok(e) = view.downcast::<PlayerView>() else {
+                return false;
+            };
+            e.update(cx, |v, cx| {
+                v.playlist = (0..50)
+                    .map(|i| {
+                        PlaylistEntry::new(
+                            format!("http://iptv.local/canal-{i}.m3u8"),
+                            Some(format!("Canal {i}")),
+                        )
+                    })
+                    .collect();
+                v.playlist_index = Some(0);
+                v.open_menu(None, cx);
+                v.hover_menu_item(6, cx); // Lista de reproducción
+                v.overlay == Some(Overlay::Menu)
+                    && v.submenu == Some(Submenu::Playlist)
+                    && v.playlist_window() == (0, 8)
+            })
+        })
+        .expect("prepare playlist submenu");
+    assert!(prepared, "hover must open the playlist submenu at the top window");
+
+    // Move the selection down 20 rows with the keyboard; the window follows.
+    let down = gpui::Keystroke::parse("down").expect("keystroke");
+    ctx.update_window(handle.into(), |_, window, cx| {
+        for _ in 0..20 {
+            window.dispatch_event(
+                gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+                    keystroke: down.clone(),
+                    is_held: false,
+                    prefer_character_input: false,
+                }),
+                cx,
+            );
+        }
+    })
+    .expect("dispatch down");
+    let scrolled = ctx
+        .update_window(handle.into(), |view, _, cx| {
+            view.downcast::<PlayerView>()
+                .map(|e| {
+                    let v = e.read(cx);
+                    v.submenu_selected == 20 && v.playlist_window() == (16, 24)
+                })
+                .unwrap_or(false)
+        })
+        .unwrap_or(false);
+    assert!(scrolled, "playlist window must follow the highlighted entry");
+    ctx.update_window(handle.into(), |_, _, _| {})
+        .expect("large playlist submenu must render");
+    let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/tmp/ui-headless-playlist-large.png");
+    ctx.capture_screenshot(handle.into())
+        .expect("screenshot")
+        .save(&out)
+        .expect("save");
+
+    // Moving into the action rows keeps the window at the tail entries.
+    ctx.update_window(handle.into(), |_, window, cx| {
+        for _ in 0..40 {
+            window.dispatch_event(
+                gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+                    keystroke: down.clone(),
+                    is_held: false,
+                    prefer_character_input: false,
+                }),
+                cx,
+            );
+        }
+    })
+    .expect("dispatch more down");
+    let tail = ctx
+        .update_window(handle.into(), |view, _, cx| {
+            view.downcast::<PlayerView>()
+                .map(|e| {
+                    let v = e.read(cx);
+                    v.submenu_selected == 52 && v.playlist_window() == (42, 50)
+                })
+                .unwrap_or(false)
+        })
+        .unwrap_or(false);
+    assert!(tail, "action rows keep the last entries visible");
+}

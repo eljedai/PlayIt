@@ -121,51 +121,93 @@ impl PlayerView {
 
     // -- Submenu widgets ------------------------------------------------------
 
+    /// A single clickable submenu row.
+    fn submenu_row(
+        &self,
+        kind: Submenu,
+        index: usize,
+        label: String,
+        current: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let highlighted = index == self.submenu_selected;
+        div()
+            .id(format!("submenu-{kind:?}-{index}"))
+            .h(px(SUBMENU_ROW_H))
+            .px_3()
+            .flex()
+            .items_center()
+            .gap_2()
+            .rounded(px(4.0))
+            .cursor_pointer()
+            .when(highlighted, |d| d.bg(white().opacity(0.16)))
+            .hover(|s| s.bg(white().opacity(0.10)))
+            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                cx.stop_propagation();
+                this.activate_submenu_item(kind, index, cx);
+            }))
+            .on_mouse_move(cx.listener(move |this, _ev, _w, cx| {
+                if this.submenu_selected != index {
+                    this.submenu_selected = index;
+                    cx.notify();
+                }
+            }))
+            .child(
+                div()
+                    .w(px(16.0))
+                    .flex_none()
+                    .text_color(rgb(0x9ecbff))
+                    .child(if current { "●" } else { "" }),
+            )
+            .child(div().flex_1().child(label))
+            .into_any_element()
+    }
+
     /// Rows for a submenu list: `(label, is_current)`, with the keyboard
     /// highlight on `submenu_selected`; clicking activates the row.
     fn submenu_rows_for(&self, kind: Submenu, cx: &mut Context<Self>) -> Vec<AnyElement> {
         self.submenu_rows(kind)
             .into_iter()
             .enumerate()
-            .map(|(i, (label, current))| {
-                let highlighted = i == self.submenu_selected;
-                div()
-                    .id(format!("submenu-{kind:?}-{i}"))
-                    .h(px(SUBMENU_ROW_H))
-                    .px_3()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .rounded(px(4.0))
-                    .cursor_pointer()
-                    .when(highlighted, |d| d.bg(white().opacity(0.16)))
-                    .hover(|s| s.bg(white().opacity(0.10)))
-                    .on_click(cx.listener(move |this, _ev, _w, cx| {
-                        cx.stop_propagation();
-                        this.activate_submenu_item(kind, i, cx);
-                    }))
-                    .on_mouse_move(cx.listener(move |this, _ev, _w, cx| {
-                        if this.submenu_selected != i {
-                            this.submenu_selected = i;
-                            cx.notify();
-                        }
-                    }))
-                    .child(
-                        div()
-                            .w(px(16.0))
-                            .flex_none()
-                            .text_color(rgb(0x9ecbff))
-                            .child(if current { "●" } else { "" }),
-                    )
-                    .child(div().flex_1().child(label))
-                    .into_any_element()
-            })
+            .map(|(i, (label, current))| self.submenu_row(kind, i, label, current, cx))
             .collect()
+    }
+
+    /// Number of playlist entries shown at once in the playlist submenu
+    /// (the rest scrolls; the three action rows are always visible).
+    const PLAYLIST_VISIBLE: usize = 8;
+
+    /// Window `(start, end)` of playlist entries visible in the submenu,
+    /// following the highlighted row; actions always come after.
+    pub(crate) fn playlist_window(&self) -> (usize, usize) {
+        let n = self.playlist.len();
+        if n <= Self::PLAYLIST_VISIBLE {
+            return (0, n);
+        }
+        let selected = self.submenu_selected.min(n + 2);
+        if selected >= n {
+            return (n - Self::PLAYLIST_VISIBLE, n);
+        }
+        let start = selected
+            .saturating_sub(Self::PLAYLIST_VISIBLE / 2)
+            .min(n - Self::PLAYLIST_VISIBLE);
+        (start, start + Self::PLAYLIST_VISIBLE)
     }
 
     /// Panel size for a submenu: shortcuts use a two-column panel so the
     /// whole list fits on screen.
     fn submenu_metrics(&self, kind: Submenu) -> (f32, f32) {
+        if kind == Submenu::Playlist {
+            let n = self.playlist.len();
+            let (start, end) = self.playlist_window();
+            let visible = (end - start)
+                + 3
+                + usize::from(start > 0)
+                + usize::from(end < n);
+            let body =
+                visible as f32 * SUBMENU_ROW_H + visible.saturating_sub(1) as f32 * ROW_GAP;
+            return (SUBMENU_W, 12.0 + 24.0 + ROW_GAP + body + 8.0);
+        }
         let rows = self.submenu_rows(kind).len();
         let (width, per_col) = if kind == Submenu::Shortcuts {
             (660.0, rows.div_ceil(2))
@@ -211,6 +253,42 @@ impl PlayerView {
                         .gap_1()
                         .children(right),
                 )
+                .into_any_element()
+        } else if kind == Submenu::Playlist {
+            // Sliding window over the entries (+ fixed actions), so long
+            // M3U/IPTV lists stay usable.
+            let all = self.submenu_rows(kind);
+            let n = self.playlist.len();
+            let (start, end) = self.playlist_window();
+            let indicator = |text: String| -> AnyElement {
+                div()
+                    .h(px(SUBMENU_ROW_H))
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .text_sm()
+                    .text_color(rgb(0x9a9a9a))
+                    .child(text)
+                    .into_any_element()
+            };
+            let mut list: Vec<AnyElement> = Vec::new();
+            if start > 0 {
+                list.push(indicator(format!("↑ {start} más")));
+            }
+            for (i, (label, current)) in all.iter().enumerate().skip(start).take(end - start) {
+                list.push(self.submenu_row(kind, i, label.clone(), *current, cx));
+            }
+            if end < n {
+                list.push(indicator(format!("↓ {} más", n - end)));
+            }
+            for (i, (label, current)) in all.iter().enumerate().skip(n) {
+                list.push(self.submenu_row(kind, i, label.clone(), *current, cx));
+            }
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .children(list)
                 .into_any_element()
         } else {
             div()
@@ -275,7 +353,7 @@ impl PlayerView {
         let mut rows: Vec<AnyElement> = Vec::with_capacity(MENU_ITEMS.len());
         for (i, (icon, label)) in MENU_ITEMS.iter().enumerate() {
             let selected = i == self.menu_selected;
-            let has_submenu = matches!(i, 2..=8);
+            let has_submenu = PlayerView::menu_submenu(i).is_some();
             rows.push(
                 div()
                     .id(format!("menu-item-{i}"))
@@ -293,10 +371,7 @@ impl PlayerView {
                         this.activate_menu_item(i, cx);
                     }))
                     .on_mouse_move(cx.listener(move |this, _ev, _w, cx| {
-                        if this.menu_selected != i {
-                            this.menu_selected = i;
-                            cx.notify();
-                        }
+                        this.hover_menu_item(i, cx);
                     }))
                     .child(div().w(px(24.0)).text_center().child(*icon))
                     .child(div().flex_1().child(*label))

@@ -23,6 +23,13 @@ pub(crate) enum UiEvent {
     FilePicked(String),
     /// A path chosen to be appended to the playlist.
     PlaylistFilePicked(String),
+    /// Result of fetching a remote M3U/M3U8/PLS playlist: (load generation,
+    /// url, entries or `None` for HLS content that mpv should play).
+    PlaylistFetched(
+        u64,
+        String,
+        Result<Option<Vec<playlist::PlaylistEntry>>, String>,
+    ),
     /// A YouTube URL was probed on the helper thread: (load generation,
     /// result). The generation guards against stale results — if the user
     /// started another load while the probe was in flight, the UI thread
@@ -341,6 +348,34 @@ impl PlayerView {
                 self.add_to_playlist_from_path(&path);
                 cx.notify();
             }
+            UiEvent::PlaylistFetched(generation, url, result) => {
+                if generation != self.load_gen {
+                    return;
+                }
+                match result {
+                    Ok(Some(entries)) if !entries.is_empty() => {
+                        let count = entries.len();
+                        let first = entries[0].source.clone();
+                        self.playlist = entries;
+                        self.playlist_index = Some(0);
+                        self.set_toast(format!("Lista de reproducción: {count} elemento(s)"));
+                        self.begin_load_internal(&first, false);
+                    }
+                    Ok(Some(_)) => {
+                        self.set_toast("La lista de reproducción está vacía".to_string());
+                    }
+                    Ok(None) => {
+                        // HLS content: mpv plays the URL as a stream.
+                        self.playback_key = None;
+                        self.set_toast(format!("Cargando: {url}"));
+                        self.player.load(&url);
+                    }
+                    Err(e) => {
+                        self.set_toast(format!("Lista: {e}"));
+                    }
+                }
+                cx.notify();
+            }
             UiEvent::YoutubeProbed(generation, result) => {
                 // A newer load may have started while we were probing;
                 // dropping the stale result avoids hijacking it.
@@ -633,6 +668,14 @@ impl PlayerView {
             }
         }
 
+        // Remote M3U/M3U8/PLS playlist URL: fetch it (an entry list is
+        // imported; HLS .m3u8 content is handed to mpv).
+        if allow_playlist_file && playlist::is_remote_playlist_url(source) {
+            self.source = Some(LoadedSource::Other);
+            self.fetch_playlist(source);
+            return;
+        }
+
         // Torrent: magnet link or a path to a .torrent file.
         if source.starts_with("magnet:") || source.ends_with(".torrent") {
             self.source = Some(LoadedSource::Torrent(source.to_string()));
@@ -704,6 +747,24 @@ impl PlayerView {
         self.playlist_index = Some(next);
         self.begin_load_internal(&source, false);
         true
+    }
+
+    /// Fetch a remote playlist on a helper thread; the result arrives as
+    /// [`UiEvent::PlaylistFetched`].
+    fn fetch_playlist(&mut self, url: &str) {
+        let ui_tx = self.ui_tx.clone();
+        let url = url.to_string();
+        let generation = self.load_gen;
+        self.set_toast("Descargando lista de reproducción…".to_string());
+        let spawned = std::thread::Builder::new()
+            .name("playlist-fetch".into())
+            .spawn(move || {
+                let result = playlist::fetch_remote(&url).map_err(|e| format!("{e:#}"));
+                let _ = ui_tx.unbounded_send(UiEvent::PlaylistFetched(generation, url, result));
+            });
+        if spawned.is_err() {
+            self.set_toast("No se pudo iniciar la descarga de la lista".to_string());
+        }
     }
 
     /// Append a picked file (or the entries of a picked M3U/M3U8) to the
@@ -1023,6 +1084,44 @@ impl PlayerView {
         self.submenu_selected = self.current_submenu_index(kind);
         self.activity(cx);
         cx.notify();
+    }
+
+    /// Submenu attached to a context-menu entry, if any.
+    pub(crate) fn menu_submenu(index: usize) -> Option<Submenu> {
+        match index {
+            2 => Some(Submenu::AudioTracks),
+            3 => Some(Submenu::Subtitles),
+            4 => Some(Submenu::Aspect),
+            5 => Some(Submenu::Quality),
+            6 => Some(Submenu::Playlist),
+            7 => Some(Submenu::Zoom),
+            8 => Some(Submenu::Shortcuts),
+            _ => None,
+        }
+    }
+
+    /// Mouse hover over a context-menu entry: highlight it and open (or
+    /// switch) its flyout submenu immediately — no click needed. Hovering an
+    /// entry without a submenu closes any open one.
+    pub(crate) fn hover_menu_item(&mut self, index: usize, cx: &mut Context<Self>) {
+        let mut dirty = self.menu_selected != index;
+        self.menu_selected = index;
+        let mut kind = Self::menu_submenu(index);
+        if kind == Some(Submenu::Quality) && self.youtube_probe.is_none() {
+            kind = None;
+        }
+        if let Some(kind) = kind {
+            if self.submenu != Some(kind) {
+                self.submenu = Some(kind);
+                self.submenu_selected = self.current_submenu_index(kind);
+                dirty = true;
+            }
+        } else if self.submenu.take().is_some() {
+            dirty = true;
+        }
+        if dirty {
+            cx.notify();
+        }
     }
 
     /// Open the aspect-ratio submenu: the context menu is shown with the
@@ -1484,7 +1583,7 @@ impl PlayerView {
                 true
             }
             "right" => {
-                if matches!(self.menu_selected, 2..=8) {
+                if Self::menu_submenu(self.menu_selected).is_some() {
                     let index = self.menu_selected;
                     self.activate_menu_item(index, cx);
                     true
@@ -1517,6 +1616,7 @@ impl PlayerView {
         }
         self.menu_pos = pos;
         self.menu_selected = 0;
+        self.submenu = None;
         self.overlay = Some(Overlay::Menu);
         self.activity(cx);
         cx.notify();
@@ -1524,6 +1624,19 @@ impl PlayerView {
 
     /// Run the context-menu entry at `index` (see [`MENU_ITEMS`]).
     pub(crate) fn activate_menu_item(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(kind) = Self::menu_submenu(index) {
+            if kind == Submenu::Quality && self.youtube_probe.is_none() {
+                self.submenu = None;
+                self.close_overlay(cx);
+                self.set_toast(
+                    "La calidad solo está disponible para vídeos de YouTube".to_string(),
+                );
+                cx.notify();
+            } else {
+                self.open_submenu(kind, cx);
+            }
+            return;
+        }
         match index {
             0 => {
                 self.close_overlay(cx);
@@ -1533,24 +1646,6 @@ impl PlayerView {
                 self.close_overlay(cx);
                 self.open_url_dialog(cx);
             }
-            2 => self.open_submenu(Submenu::AudioTracks, cx),
-            3 => self.open_submenu(Submenu::Subtitles, cx),
-            4 => self.open_submenu(Submenu::Aspect, cx),
-            5 => {
-                if self.youtube_probe.is_some() {
-                    self.open_submenu(Submenu::Quality, cx);
-                } else {
-                    self.submenu = None;
-                    self.close_overlay(cx);
-                    self.set_toast(
-                        "La calidad solo está disponible para vídeos de YouTube".to_string(),
-                    );
-                    cx.notify();
-                }
-            }
-            6 => self.open_submenu(Submenu::Playlist, cx),
-            7 => self.open_submenu(Submenu::Zoom, cx),
-            8 => self.open_submenu(Submenu::Shortcuts, cx),
             9 => {
                 self.close_overlay(cx);
                 self.download_current(cx);

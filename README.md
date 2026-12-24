@@ -58,10 +58,15 @@ reproducción y picture-in-picture.
   archivo actual, añadir archivo(s) con el selector nativo, vaciar lista y
   elegir cualquier entrada. Se avanza automáticamente al terminar cada
   elemento.
-  - **Lectura de M3U/M3U8**: abrir un `.m3u`/`.m3u8` local lo carga como
-    lista (títulos `#EXTINF`, comentarios ignorados, rutas relativas al
-    archivo). Los `.m3u8` con etiquetas HLS (`#EXT-X-…`) se reproducen como
-    stream HLS. Soltar **varios archivos** a la vez crea una lista con ellos.
+  - **Lectura de M3U/M3U8/PLS**: abrir un `.m3u`/`.m3u8`/`.pls` local lo
+    importa como lista (`#EXTINF` con atributos entrecomillados y comas en
+    el título, rutas relativas al archivo, PLS `FileN`/`TitleN`). También se
+    pueden importar **listas remotas** `http(s)://…m3u|m3u8|pls` (se
+    descargan en segundo plano y sus entradas relativas se resuelven contra
+    la URL). Los `.m3u8` con etiquetas HLS (`#EXT-X-…`) se reproducen como
+    stream HLS. Las listas largas (p. ej. IPTV) usan una **ventana
+    deslizante** en el submenú. Soltar **varios archivos** a la vez crea una
+    lista con ellos.
 - **Picture-in-picture**: el icono PiP abre una ventanita siempre encima con
   el vídeo (en Wayland como superficie `wlr-layer-shell` anclada abajo a la
   derecha; en X11 como ventana popup en la esquina) y **oculta el vídeo de la
@@ -80,7 +85,10 @@ reproducción y picture-in-picture.
     4:3, 1:1, 16:10, 2.35:1) · **Calidad de YouTube ›** · **Lista de
     reproducción ›** · **Zoom ›** · **Atajos de teclado ›**
   - Descargar vídeo · Estadísticas · Información de PlayIt · Ayuda · Salir
-  Los submenús se despliegan junto al menú (flyout), sin cambiar de pantalla.
+  Los submenús se despliegan junto al menú (flyout) **al pasar el ratón
+  (hover)** sobre la entrada (también con clic o →), sin cambiar de pantalla;
+  al pasar a otra entrada con submenú se cambia directamente, y sobre una sin
+  submenú se cierra.
 - **Atajos de teclado editables**: el submenú **Atajos de teclado** lista
   todos los atajos; al pulsar uno se captura la nueva combinación (si choca
   con otra acción, se intercambian) y **Restablecer atajos** vuelve a los
