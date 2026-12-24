@@ -29,7 +29,24 @@ pub(crate) enum Overlay {
     Stats,
     Url,
     FileBrowser,
+    /// Context menu (right-click, menu button, Shift+F10).
+    Menu,
 }
+
+/// Entries of the context menu: (icon, label). Order matters — the keyboard
+/// handler and [`PlayerView::activate_menu_item`] switch on these indices.
+pub(crate) const MENU_ITEMS: [(&str, &str); 10] = [
+    ("📁", "Abrir archivo…"),
+    ("🔗", "Abrir URL / torrent…"),
+    ("📋", "Pegar y abrir"),
+    ("🎧", "Pistas y subtítulos"),
+    ("📐", "Relación de aspecto"),
+    ("🔍", "Acercar (zoom +)"),
+    ("🔎", "Alejar (zoom −)"),
+    ("📊", "Estadísticas"),
+    ("❓", "Ayuda"),
+    ("🚪", "Salir"),
+];
 
 /// State for the "open file" browser overlay.
 pub(crate) struct FileBrowser {
@@ -78,6 +95,16 @@ pub(crate) struct PlayerView {
     aspect_index: usize,
     /// True while the user is dragging the seek bar.
     pub(crate) seeking: bool,
+    /// True while the user is dragging the volume slider.
+    pub(crate) volume_dragging: bool,
+    /// Where the context menu was triggered (window coordinates); `None`
+    /// falls back to the bottom-right corner.
+    pub(crate) menu_pos: Option<Point<Pixels>>,
+    /// Keyboard-highlighted entry of the context menu.
+    pub(crate) menu_selected: usize,
+    /// First path of the in-flight file drag; [`FileDropEvent::Submit`] only
+    /// carries the position, so the paths observed on `Entered` are cached.
+    dropped_path: Option<PathBuf>,
 }
 
 impl PlayerView {
@@ -106,6 +133,10 @@ impl PlayerView {
             last_title: String::new(),
             aspect_index: 0,
             seeking: false,
+            volume_dragging: false,
+            menu_pos: None,
+            menu_selected: 0,
+            dropped_path: None,
         };
 
         // Drive the UI from the engine/helper channel. The future is polled on
@@ -140,6 +171,7 @@ impl PlayerView {
                     view.handle_file_browser_keystroke(ev, cx);
                     true
                 }
+                Some(Overlay::Menu) => view.handle_menu_keystroke(ev, cx),
                 _ => false,
             });
             if handled {
@@ -385,7 +417,7 @@ impl PlayerView {
         fb.selected = 0;
     }
 
-    fn close_overlay(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn close_overlay(&mut self, cx: &mut Context<Self>) {
         self.overlay = None;
         self.file_browser = None;
         cx.notify();
@@ -421,6 +453,17 @@ impl PlayerView {
             "backspace" => {
                 self.url_buffer.pop();
                 cx.notify();
+            }
+            "v" if ev.keystroke.modifiers.control => {
+                // Ctrl+V pastes into the URL field being edited.
+                if let Some(text) = cx
+                    .read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .map(|s| s.trim().to_string())
+                {
+                    self.url_buffer.push_str(&text);
+                    cx.notify();
+                }
             }
             _ => {
                 // Prefer the composed character (handles shift, accents, …).
@@ -496,6 +539,146 @@ impl PlayerView {
             _ => {}
         }
     }
+
+    fn handle_menu_keystroke(&mut self, ev: &KeystrokeEvent, cx: &mut Context<Self>) -> bool {
+        match ev.keystroke.key.as_str() {
+            "escape" => {
+                self.close_overlay(cx);
+                true
+            }
+            "up" => {
+                if self.menu_selected > 0 {
+                    self.menu_selected -= 1;
+                    cx.notify();
+                }
+                true
+            }
+            "down" => {
+                if self.menu_selected + 1 < MENU_ITEMS.len() {
+                    self.menu_selected += 1;
+                    cx.notify();
+                }
+                true
+            }
+            "enter" => {
+                let index = self.menu_selected;
+                self.activate_menu_item(index, cx);
+                true
+            }
+            // Anything else (e.g. Ctrl+V) falls through to the global keymap.
+            _ => false,
+        }
+    }
+
+    // -- context menu -------------------------------------------------------
+
+    /// Open the context menu at `pos` (window coordinates), or close it if it
+    /// is already open. Other modals take precedence and are left untouched.
+    pub(crate) fn open_menu(&mut self, pos: Option<Point<Pixels>>, cx: &mut Context<Self>) {
+        match self.overlay {
+            Some(Overlay::Menu) => {
+                self.close_overlay(cx);
+                return;
+            }
+            Some(_) => return,
+            None => {}
+        }
+        self.menu_pos = pos;
+        self.menu_selected = 0;
+        self.overlay = Some(Overlay::Menu);
+        self.activity(cx);
+        cx.notify();
+    }
+
+    /// Run the context-menu entry at `index` (see [`MENU_ITEMS`]).
+    pub(crate) fn activate_menu_item(&mut self, index: usize, cx: &mut Context<Self>) {
+        match index {
+            0 => {
+                self.close_overlay(cx);
+                self.open_file_browser(false, cx);
+            }
+            1 => {
+                self.close_overlay(cx);
+                self.open_url_dialog(cx);
+            }
+            2 => self.paste_from_clipboard(cx),
+            3 => {
+                self.overlay = Some(Overlay::Tracks);
+                cx.notify();
+            }
+            4 => {
+                self.close_overlay(cx);
+                self.cycle_aspect(cx);
+            }
+            5 => {
+                self.close_overlay(cx);
+                self.player.zoom_delta(0.1);
+                self.activity(cx);
+                cx.notify();
+            }
+            6 => {
+                self.close_overlay(cx);
+                self.player.zoom_delta(-0.1);
+                self.activity(cx);
+                cx.notify();
+            }
+            7 => {
+                self.overlay = Some(Overlay::Stats);
+                cx.notify();
+            }
+            8 => {
+                self.overlay = Some(Overlay::Help);
+                cx.notify();
+            }
+            _ => cx.quit(),
+        }
+    }
+
+    // -- clipboard / drag-and-drop ------------------------------------------
+
+    /// Paste the clipboard text and open it as media. When the URL dialog is
+    /// open the text goes into its buffer instead.
+    fn paste_from_clipboard(&mut self, cx: &mut Context<Self>) {
+        let text = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        match text {
+            Some(text) => {
+                if self.overlay == Some(Overlay::Url) {
+                    self.url_buffer.push_str(&text);
+                } else {
+                    self.close_overlay(cx);
+                    self.begin_load(&text);
+                }
+            }
+            None => self.set_toast("El portapapeles está vacío".to_string()),
+        }
+        self.activity(cx);
+        cx.notify();
+    }
+
+    /// Handle a platform file drag: cache the paths on `Entered` (gpui's
+    /// `Submit` only carries the position) and load the first one on drop.
+    fn handle_file_drop(&mut self, ev: &FileDropEvent) {
+        match ev {
+            FileDropEvent::Entered { paths, .. } => {
+                self.dropped_path = paths.paths().first().cloned();
+            }
+            FileDropEvent::Submit { .. } => {
+                if let Some(path) = self.dropped_path.take() {
+                    let source = path.to_string_lossy().into_owned();
+                    self.begin_load(&source);
+                }
+            }
+            FileDropEvent::Exited | FileDropEvent::Ended | FileDropEvent::Pending { .. } => {
+                if matches!(ev, FileDropEvent::Exited | FileDropEvent::Ended) {
+                    self.dropped_path = None;
+                }
+            }
+        }
+    }
 }
 
 /// Whether a path looks like a media file worth listing.
@@ -547,7 +730,32 @@ impl Render for PlayerView {
             .relative()
             .bg(black())
             .overflow_hidden()
-            .on_mouse_move(cx.listener(|this, _ev, _window, cx| this.activity(cx)));
+            .on_mouse_move(cx.listener(|this, _ev, _window, cx| this.activity(cx)))
+            // Right-click anywhere opens the context menu.
+            .on_mouse_down(MouseButton::Right, cx.listener(|this, ev: &MouseDownEvent, _w, cx| {
+                this.open_menu(Some(ev.position), cx);
+            }))
+            // Drag-and-drop: open the dropped file (or .torrent) directly.
+            .on_drop(cx.listener(|this, ev: &FileDropEvent, _w, _cx| {
+                this.handle_file_drop(ev);
+            }));
+
+        // Mouse wheel adjusts the volume — except while a modal is open,
+        // where the wheel belongs to the list/panel underneath.
+        if self.overlay.is_none() {
+            root = root.on_scroll(cx.listener(|this, ev: &ScrollEvent, _w, cx| {
+                let dy = match ev.delta {
+                    ScrollDelta::Pixels(p) => f32::from(p.y) / 40.0,
+                    ScrollDelta::Lines(p) => p.y,
+                };
+                if dy != 0.0 {
+                    // Scroll up (negative dy) raises the volume.
+                    this.player.volume_delta((-dy * 2.5) as f64);
+                    this.activity(cx);
+                    cx.notify();
+                }
+            }));
+        }
 
         root = root.child(self.render_video());
         if show_controls {
@@ -586,24 +794,30 @@ impl PlayerView {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &crate::SeekBackward, _w, cx| {
-                this.player.seek_relative(-5.0);
+                this.player.seek_relative(-10.0);
                 this.activity(cx);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &crate::SeekForward, _w, cx| {
-                this.player.seek_relative(5.0);
+                this.player.seek_relative(10.0);
                 this.activity(cx);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &crate::VolumeUp, _w, cx| {
-                this.player.volume_delta(5.0);
+                this.player.volume_delta(2.0);
                 this.activity(cx);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &crate::VolumeDown, _w, cx| {
-                this.player.volume_delta(-5.0);
+                this.player.volume_delta(-2.0);
                 this.activity(cx);
                 cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &crate::Paste, _w, cx| {
+                this.paste_from_clipboard(cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::ShowMenu, _w, cx| {
+                this.open_menu(None, cx);
             }))
             .on_action(cx.listener(|this, _: &crate::ToggleMute, _w, cx| {
                 this.player.toggle_mute();

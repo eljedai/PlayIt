@@ -1,9 +1,22 @@
-//! The bottom control bar: seek bar, transport buttons, time and volume.
+//! The bottom control bar: seek bar plus a translucent row with the transport
+//! buttons centered (−10 s / play-pause / +10 s), the time on the left and
+//! volume + context menu on the right.
 
 use gpui::prelude::*;
 use gpui::*;
 
-use crate::app::{Overlay, PlayerView};
+use crate::app::PlayerView;
+
+// Layout constants of the right-hand cluster, from the right edge inwards:
+// [pad][menu button][gap][volume slider][gap][mute button][pad]. They fix the
+// slider's window-space x origin so drags can be mapped to a fraction.
+const BAR_PAD: f32 = 16.0;
+const SIDE_BTN: f32 = 36.0;
+const VOL_W: f32 = 120.0;
+const CLUSTER_GAP: f32 = 12.0;
+/// Window-space x of the volume slider's left edge, as a distance from the
+/// right edge of the window.
+const VOL_RIGHT_OFFSET: f32 = BAR_PAD + SIDE_BTN + CLUSTER_GAP + VOL_W;
 
 impl PlayerView {
     pub(crate) fn render_controls(
@@ -18,7 +31,6 @@ impl PlayerView {
             .right_0()
             .flex()
             .flex_col()
-            .bg(black().opacity(0.65))
             .child(self.render_seek_bar(cx))
             .child(self.render_control_row(cx))
             .into_any_element()
@@ -69,7 +81,7 @@ impl PlayerView {
                 div()
                     .w_full()
                     .h(px(5.0))
-                    .bg(rgb(0x5a5a5a))
+                    .bg(white().opacity(0.25))
                     .relative()
                     .rounded(px(2.5))
                     .overflow_hidden()
@@ -111,6 +123,8 @@ impl PlayerView {
         cx.notify();
     }
 
+    /// The translucent control row: time (left), three circular transport
+    /// buttons (center), volume slider + context menu (right).
     fn render_control_row(&self, cx: &mut Context<Self>) -> Div {
         let paused = self.state.paused;
         let muted = self.state.mute;
@@ -119,157 +133,213 @@ impl PlayerView {
 
         div()
             .w_full()
-            .h(px(44.0))
+            .h(px(64.0))
             .flex()
             .items_center()
-            .gap_2()
-            .px_3()
-            // Left: play/pause + time
-            .child(self.icon_button(
-                paused_icon(paused),
-                cx.listener(|this, _ev, _w, cx| {
-                    this.player.play_pause();
-                    this.activity(cx);
-                    cx.notify();
-                }),
-            ))
+            .bg(black().opacity(0.45))
+            .border_t_1()
+            .border_color(white().opacity(0.08))
+            // Left: elapsed / total time (+ speed badge when ≠ 1x).
             .child(
                 div()
-                    .text_sm()
-                    .text_color(white())
-                    .child(format!(
-                        "{} / {}",
-                        fmt_time(self.state.time_pos.unwrap_or(0.0)),
-                        fmt_time(self.state.duration.unwrap_or(0.0))
+                    .flex_1()
+                    .px_4()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(white().opacity(0.9))
+                            .child(format!(
+                                "{} / {}",
+                                fmt_time(self.state.time_pos.unwrap_or(0.0)),
+                                fmt_time(self.state.duration.unwrap_or(0.0))
+                            )),
+                    )
+                    .when(speed != 1.0, |d| {
+                        d.child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(0xfbbf24))
+                                .child(format!("{:.2}x", speed)),
+                        )
+                    }),
+            )
+            // Center: −10 s, play/pause, +10 s — circles, as requested.
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_4()
+                    .child(self.round_button(
+                        "⏪",
+                        px(44.0),
+                        "btn-back10",
+                        cx.listener(|this, _ev, _w, cx| {
+                            this.player.seek_relative(-10.0);
+                            this.activity(cx);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(self.round_button(
+                        if paused { "▶" } else { "❚❚" },
+                        px(52.0),
+                        "btn-playpause",
+                        cx.listener(|this, _ev, _w, cx| {
+                            this.player.play_pause();
+                            this.activity(cx);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(self.round_button(
+                        "⏩",
+                        px(44.0),
+                        "btn-fwd10",
+                        cx.listener(|this, _ev, _w, cx| {
+                            this.player.seek_relative(10.0);
+                            this.activity(cx);
+                            cx.notify();
+                        }),
                     )),
             )
-            .child(div().flex_1())
-            // Right: volume, speed, and tool buttons
+            // Right: mute, volume slider, context menu.
             .child(
                 div()
-                    .text_sm()
-                    .text_color(white())
-                    .child(format!(
-                        "Vol {}",
+                    .flex_1()
+                    .px_4()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap_3()
+                    .child(self.round_button(
                         if muted {
-                            "mudo".to_string()
+                            "🔇"
+                        } else if volume < 50.0 {
+                            "🔉"
                         } else {
-                            format!("{:.0}%", volume)
-                        }
+                            "🔊"
+                        },
+                        px(SIDE_BTN),
+                        "btn-mute",
+                        cx.listener(|this, _ev, _w, cx| {
+                            this.player.toggle_mute();
+                            this.activity(cx);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(self.render_volume_slider(cx))
+                    .child(self.round_button(
+                        "⋮",
+                        px(SIDE_BTN),
+                        "btn-menu",
+                        cx.listener(|this, ev: &ClickEvent, _w, cx| {
+                            this.open_menu(Some(ev.position()), cx);
+                        }),
                     )),
             )
-            .child(self.icon_button(
-                if muted { "🔇" } else { "🔊" },
-                cx.listener(|this, _ev, _w, cx| {
-                    this.player.toggle_mute();
-                    this.activity(cx);
-                    cx.notify();
-                }),
-            ))
-            .when(speed != 1.0, |this| {
-                this.child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(0xfbbf24))
-                        .child(format!("{:.2}x", speed)),
-                )
-            })
-            .child(self.divider())
-            .child(self.tool_button(
-                "Pistas",
-                cx.listener(|this, _ev, _w, cx| {
-                    this.overlay = Some(Overlay::Tracks);
-                    cx.notify();
-                }),
-            ))
-            .child(self.tool_button(
-                "Archivo",
-                cx.listener(|this, _ev, _w, cx| {
-                    this.open_file_browser(false, cx);
-                }),
-            ))
-            .child(self.tool_button(
-                "URL",
-                cx.listener(|this, _ev, _w, cx| {
-                    this.open_url_dialog(cx);
-                }),
-            ))
-            .child(self.tool_button(
-                "Aspecto",
-                cx.listener(|this, _ev, _w, cx| {
-                    this.cycle_aspect(cx);
-                }),
-            ))
-            .child(self.tool_button(
-                "Stats",
-                cx.listener(|this, _ev, _w, cx| {
-                    this.overlay = if this.overlay == Some(Overlay::Stats) {
-                        None
-                    } else {
-                        Some(Overlay::Stats)
-                    };
-                    cx.notify();
-                }),
-            ))
-            .child(self.tool_button(
-                "?",
-                cx.listener(|this, _ev, _w, cx| {
-                    this.overlay = Some(Overlay::Help);
-                    cx.notify();
-                }),
-            ))
     }
 
-    /// A small icon button (play/pause, mute).
-    fn icon_button(
+    /// Draggable volume slider (0–100%). The hit fraction is computed from the
+    /// pointer's window-space x against the slider's fixed layout origin (see
+    /// the [`VOL_RIGHT_OFFSET`] constant).
+    fn render_volume_slider(&self, cx: &mut Context<Self>) -> AnyElement {
+        let volume = self.state.volume.clamp(0.0, 100.0);
+        let frac = volume / 100.0;
+
+        div()
+            .id("volume")
+            .w(px(VOL_W))
+            .h(px(16.0))
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                this.volume_dragging = true;
+                let width = f32::from(window.bounds().size.width);
+                this.volume_to(ev.position.x, width, cx);
+            }))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                if this.volume_dragging {
+                    let width = f32::from(window.bounds().size.width);
+                    this.volume_to(ev.position.x, width, cx);
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _ev, _window, cx| {
+                this.volume_dragging = false;
+                cx.notify();
+            }))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _ev, _window, cx| {
+                this.volume_dragging = false;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .w_full()
+                    .h(px(4.0))
+                    .bg(white().opacity(0.25))
+                    .relative()
+                    .rounded(px(2.0))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top_0()
+                            .bottom_0()
+                            .w(relative(frac as f32))
+                            .bg(white())
+                            .rounded(px(2.0)),
+                    )
+                    .child(
+                        // Thumb
+                        div()
+                            .absolute()
+                            .top(px(-3.0))
+                            .left(relative(frac as f32))
+                            .size(px(10.0))
+                            .rounded_full()
+                            .bg(white())
+                            .shadow_sm(),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Map a pointer x (window space) to a 0–100 volume value.
+    fn volume_to(&self, x: Pixels, window_width: f32, cx: &mut Context<Self>) {
+        if window_width <= 0.0 {
+            return;
+        }
+        let left = window_width - VOL_RIGHT_OFFSET;
+        let frac = ((f32::from(x) - left) / VOL_W).clamp(0.0, 1.0);
+        self.player.set_volume(frac as f64 * 100.0);
+        cx.notify();
+    }
+
+    /// A circular icon button (transport, mute, menu).
+    fn round_button(
         &self,
-        label: &'static str,
+        icon: &'static str,
+        size: Pixels,
+        id: &'static str,
         on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> AnyElement {
         div()
-            .id(format!("icon-{label}"))
-            .px_2()
-            .py_1()
-            .rounded(px(4.0))
+            .id(id)
+            .size(size)
+            .rounded_full()
+            .bg(white().opacity(0.12))
+            .flex()
+            .items_center()
+            .justify_center()
             .text_lg()
             .text_color(white())
             .cursor_pointer()
-            .hover(|style| style.bg(white().opacity(0.15)))
+            .hover(|style| style.bg(white().opacity(0.24)))
             .on_click(on_click)
-            .child(label)
+            .child(icon)
             .into_any_element()
-    }
-
-    /// A text tool button (used for the labelled controls on the right).
-    fn tool_button(
-        &self,
-        label: &'static str,
-        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    ) -> AnyElement {
-        div()
-            .id(format!("tool-{label}"))
-            .px_2()
-            .py_1()
-            .rounded(px(4.0))
-            .text_sm()
-            .text_color(rgb(0xd0d0d0))
-            .cursor_pointer()
-            .hover(|style| style.bg(white().opacity(0.15)).text_color(white()))
-            .on_click(on_click)
-            .child(label)
-            .into_any_element()
-    }
-
-    fn divider(&self) -> Div {
-        div().w(px(1.0)).h(px(20.0)).bg(white().opacity(0.2)).mx_1()
-    }
-}
-
-fn paused_icon(paused: bool) -> &'static str {
-    if paused {
-        "▶"
-    } else {
-        "❚❚"
     }
 }
 

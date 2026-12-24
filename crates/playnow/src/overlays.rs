@@ -10,7 +10,7 @@ use crate::app::{Overlay, PlayerView};
 impl PlayerView {
     pub(crate) fn render_overlay(
         &self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match self.overlay {
@@ -19,6 +19,7 @@ impl PlayerView {
             Some(Overlay::Tracks) => self.render_tracks(cx),
             Some(Overlay::Help) => self.render_help(cx),
             Some(Overlay::Stats) => self.render_stats(cx),
+            Some(Overlay::Menu) => self.render_menu(window, cx),
             None => div().into_any_element(),
         }
     }
@@ -72,7 +73,7 @@ impl PlayerView {
                     div()
                         .text_sm()
                         .text_color(rgb(0x9a9a9a))
-                        .child("Enter para abrir · Backspace borra · Esc cancela"),
+                        .child("Enter para abrir · Ctrl+V pega · Backspace borra · Esc cancela"),
                 )
                 .child(
                     div()
@@ -137,6 +138,95 @@ impl PlayerView {
                         .child("↑/↓ navegar · Enter abrir/carpeta · Backspace subir · Esc cancela"),
                 ),
         )
+    }
+
+    // -- Context menu ---------------------------------------------------------
+
+    /// The context menu: a small panel opened near its trigger point (or the
+    /// bottom-right corner for keyboard/menu-button activation). Clicking the
+    /// dimmed backdrop closes it; rows also respond to hover and arrow keys.
+    fn render_menu(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        use crate::app::MENU_ITEMS;
+
+        const MENU_W: f32 = 264.0;
+        const ROW_H: f32 = 34.0;
+        let menu_h = ROW_H * MENU_ITEMS.len() as f32 + 12.0;
+        let win_w = f32::from(window.bounds().size.width);
+        let win_h = f32::from(window.bounds().size.height);
+
+        // Open up-and-left of the trigger, clamped inside the window.
+        let (trigger_x, trigger_y) = self
+            .menu_pos
+            .map(|p| (f32::from(p.x), f32::from(p.y)))
+            .unwrap_or((win_w - 24.0, win_h - 24.0));
+        let x = (trigger_x - MENU_W).clamp(8.0, (win_w - MENU_W - 8.0).max(8.0));
+        let y = (trigger_y - menu_h).clamp(8.0, (win_h - menu_h - 8.0).max(8.0));
+
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(MENU_ITEMS.len());
+        for (i, (icon, label)) in MENU_ITEMS.iter().enumerate() {
+            let selected = i == self.menu_selected;
+            rows.push(
+                div()
+                    .id(format!("menu-item-{i}"))
+                    .h(px(ROW_H))
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .when(selected, |d| d.bg(white().opacity(0.16)))
+                    .hover(|s| s.bg(white().opacity(0.10)))
+                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        this.activate_menu_item(i, cx);
+                    }))
+                    .on_mouse_move(cx.listener(move |this, _ev, _w, cx| {
+                        if this.menu_selected != i {
+                            this.menu_selected = i;
+                            cx.notify();
+                        }
+                    }))
+                    .child(div().w(px(24.0)).text_center().child(*icon))
+                    .child(div().flex_1().child(*label))
+                    .into_any_element(),
+            );
+        }
+
+        div()
+            .id("menu-backdrop")
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .bg(black().opacity(0.25))
+            .on_click(cx.listener(|this, _ev, _w, cx| {
+                // Clicking the backdrop closes the menu — but a row click has
+                // already switched the overlay (or quit) by the time this
+                // bubbles up, so only close while the menu is still open.
+                if this.overlay == Some(Overlay::Menu) {
+                    this.close_overlay(cx);
+                }
+            }))
+            .child(
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(MENU_W))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p(px(6.0))
+                    .rounded(px(8.0))
+                    .bg(rgb(0x1c1c1c).opacity(0.97))
+                    .border_1()
+                    .border_color(white().opacity(0.14))
+                    .shadow_lg()
+                    .text_color(white())
+                    .children(rows),
+            )
+            .into_any_element()
     }
 
     // -- Tracks -------------------------------------------------------------
@@ -268,10 +358,14 @@ impl PlayerView {
     // -- Help ---------------------------------------------------------------
 
     fn render_help(&self, _cx: &mut Context<Self>) -> AnyElement {
-        const KEYS: [(&str, &str); 19] = [
+        const KEYS: [(&str, &str); 23] = [
             ("Espacio", "Reproducir / pausar"),
-            ("← / →", "Retroceder / avanzar 5 s"),
-            ("↑ / ↓", "Volumen ±5%"),
+            ("← / →", "Retroceder / avanzar 10 s"),
+            ("↑ / ↓", "Volumen ±2%"),
+            ("Rueda", "Volumen ±2%"),
+            ("Ctrl+V", "Pegar y abrir (URL, magnet, ruta)"),
+            ("Clic derecho", "Menú contextual"),
+            ("Arrastrar", "Soltar un archivo para abrirlo"),
             ("M", "Silenciar"),
             ("F", "Pantalla completa"),
             ("S", "Captura (PNG)"),

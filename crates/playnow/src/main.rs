@@ -39,6 +39,10 @@ gpui::actions!([
     ResetSpeed,
     ToggleStats,
     ShowHelp,
+    /// Open the context menu (right-click / menu button / Shift+F10).
+    ShowMenu,
+    /// Paste the clipboard contents and open them as media.
+    Paste,
     Quit,
     CloseOverlay,
 ]);
@@ -113,6 +117,8 @@ fn main() {
             KeyBinding::new("backspace", ResetSpeed, None),
             KeyBinding::new("i", ToggleStats, None),
             KeyBinding::new("?", ShowHelp, None),
+            KeyBinding::new("ctrl-v", Paste, None),
+            KeyBinding::new("shift+f10", ShowMenu, None),
             KeyBinding::new("q", Quit, None),
             KeyBinding::new("escape", CloseOverlay, None),
         ]);
