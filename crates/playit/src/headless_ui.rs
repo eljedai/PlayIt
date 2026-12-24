@@ -1422,12 +1422,12 @@ fn resume_dialog_continue_or_restart() {
     );
 }
 
-/// Shortcuts submenu lists every shortcut with its key, a shortcut can be
-/// re-captured (swapping with any conflicting action) and defaults can be
-/// restored.
+/// Shortcuts live in a dedicated dialog: it lists every action with its
+/// key, clicking/Enter on a row captures a new combination (swapping
+/// conflicts), reset restores defaults, Esc cancels capture or closes it.
 #[test]
-fn shortcuts_submenu_rebinds_and_resets() {
-    use crate::app::{Overlay, Submenu};
+fn shortcuts_dialog_rebinds_and_resets() {
+    use crate::app::Overlay;
     use crate::shortcuts;
 
     let (ui_tx, ui_rx) = futures::channel::mpsc::unbounded::<UiEvent>();
@@ -1454,6 +1454,22 @@ fn shortcuts_submenu_rebinds_and_resets() {
         })
         .expect("failed to open headless window");
 
+    let send_key = |ctx: &mut HeadlessAppContext, raw: &'static str| {
+        let ks = gpui::Keystroke::parse(raw).expect("keystroke");
+        ctx.update_window(handle.into(), |_, window, cx| {
+            window.dispatch_event(
+                gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+                    keystroke: ks,
+                    is_held: false,
+                    prefer_character_input: false,
+                }),
+                cx,
+            );
+        })
+        .expect("dispatch key");
+    };
+
+    // Menu item "Atajos de teclado" opens the dialog (not a submenu).
     let opened = ctx
         .update_window(handle.into(), |view, _, cx| {
             let Ok(e) = view.downcast::<PlayerView>() else {
@@ -1461,20 +1477,17 @@ fn shortcuts_submenu_rebinds_and_resets() {
             };
             e.update(cx, |v, cx| {
                 v.open_menu(None, cx);
-                v.activate_menu_item(8, cx); // Atajos de teclado
-                let rows = v.submenu_rows(Submenu::Shortcuts);
-                v.overlay == Some(Overlay::Menu)
-                    && v.submenu == Some(Submenu::Shortcuts)
-                    && rows.len() == shortcuts::SHORTCUTS.len() + 1
-                    && rows[13].0.contains("Alt + +")
-                    && rows[13].0.contains("Acercar")
-                    && rows[rows.len() - 1].0.contains("Restablecer")
+                v.activate_menu_item(8, cx);
+                v.overlay == Some(Overlay::Shortcuts)
+                    && v.submenu.is_none()
+                    && v.capture_shortcut.is_none()
+                    && v.submenu_selected == 0
             })
         })
-        .expect("open shortcuts submenu");
-    assert!(opened, "shortcuts submenu must list all shortcuts + reset");
+        .expect("open shortcuts dialog");
+    assert!(opened, "shortcuts must open in a dedicated dialog");
     ctx.update_window(handle.into(), |_, _, _| {})
-        .expect("shortcuts submenu must render");
+        .expect("shortcuts dialog must render");
     let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/tmp/ui-headless-shortcuts.png");
     ctx.capture_screenshot(handle.into())
@@ -1482,40 +1495,54 @@ fn shortcuts_submenu_rebinds_and_resets() {
         .save(&out)
         .expect("save");
 
-    // Start capture for "Silenciar" (index 5) and press Ctrl+B.
+    // Enter starts capture on row 0; Esc cancels capture keeping the dialog.
+    send_key(&mut ctx, "enter");
+    let capturing = ctx
+        .update_window(handle.into(), |view, _, cx| {
+            view.downcast::<PlayerView>()
+                .map(|e| {
+                    let v = e.read(cx);
+                    v.overlay == Some(Overlay::Shortcuts) && v.capture_shortcut == Some(0)
+                })
+                .unwrap_or(false)
+        })
+        .unwrap_or(false);
+    assert!(capturing, "Enter on a shortcut row must start capture");
+    send_key(&mut ctx, "escape");
+    let cancelled = ctx
+        .update_window(handle.into(), |view, _, cx| {
+            view.downcast::<PlayerView>()
+                .map(|e| {
+                    let v = e.read(cx);
+                    v.overlay == Some(Overlay::Shortcuts) && v.capture_shortcut.is_none()
+                })
+                .unwrap_or(false)
+        })
+        .unwrap_or(false);
+    assert!(cancelled, "Esc during capture must only cancel the capture");
+
+    // Clicking "Silenciar" (index 5) starts capture; Ctrl+B becomes its key.
     let capturing = ctx
         .update_window(handle.into(), |view, _, cx| {
             let Ok(e) = view.downcast::<PlayerView>() else {
                 return false;
             };
             e.update(cx, |v, cx| {
-                v.activate_submenu_item(Submenu::Shortcuts, 5, cx);
-                v.overlay == Some(Overlay::CaptureShortcut) && v.capture_shortcut == Some(5)
+                v.activate_shortcut_dialog_row(5, cx);
+                v.overlay == Some(Overlay::Shortcuts) && v.capture_shortcut == Some(5)
             })
         })
         .expect("start capture");
-    assert!(capturing, "selecting a shortcut must open capture mode");
+    assert!(capturing, "clicking a row must start capture in the dialog");
     ctx.update_window(handle.into(), |_, _, _| {})
-        .expect("capture overlay must render");
+        .expect("capture state must render");
     let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/tmp/ui-headless-capture.png");
     ctx.capture_screenshot(handle.into())
         .expect("screenshot")
         .save(&out)
         .expect("save");
-
-    let keystroke = gpui::Keystroke::parse("ctrl-b").expect("keystroke");
-    ctx.update_window(handle.into(), |_, window, cx| {
-        window.dispatch_event(
-            gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
-                keystroke: keystroke.clone(),
-                is_held: false,
-                prefer_character_input: false,
-            }),
-            cx,
-        );
-    })
-    .expect("dispatch key");
+    send_key(&mut ctx, "ctrl-b");
     let rebound = ctx
         .update_window(handle.into(), |view, _, cx| {
             view.downcast::<PlayerView>()
@@ -1523,8 +1550,7 @@ fn shortcuts_submenu_rebinds_and_resets() {
                     let v = e.read(cx);
                     v.capture_shortcut.is_none()
                         && v.shortcut_keys[5] == "ctrl-b"
-                        && v.overlay == Some(Overlay::Menu)
-                        && v.submenu == Some(Submenu::Shortcuts)
+                        && v.overlay == Some(Overlay::Shortcuts)
                 })
                 .unwrap_or(false)
         })
@@ -1535,23 +1561,12 @@ fn shortcuts_submenu_rebinds_and_resets() {
     ctx.update_window(handle.into(), |view, _, cx| {
         if let Ok(e) = view.downcast::<PlayerView>() {
             e.update(cx, |v, cx| {
-                v.activate_submenu_item(Submenu::Shortcuts, 5, cx);
+                v.activate_shortcut_dialog_row(5, cx);
             });
         }
     })
     .expect("start second capture");
-    let space = gpui::Keystroke::parse("space").expect("keystroke");
-    ctx.update_window(handle.into(), |_, window, cx| {
-        window.dispatch_event(
-            gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
-                keystroke: space,
-                is_held: false,
-                prefer_character_input: false,
-            }),
-            cx,
-        );
-    })
-    .expect("dispatch space");
+    send_key(&mut ctx, "space");
     let swapped = ctx
         .update_window(handle.into(), |view, _, cx| {
             view.downcast::<PlayerView>()
@@ -1564,7 +1579,7 @@ fn shortcuts_submenu_rebinds_and_resets() {
         .unwrap_or(false);
     assert!(swapped, "conflicting bindings must swap actions");
 
-    // Reset to defaults.
+    // Reset row restores the defaults and keeps the dialog open.
     let reset = ctx
         .update_window(handle.into(), |view, _, cx| {
             let Ok(e) = view.downcast::<PlayerView>() else {
@@ -1572,14 +1587,24 @@ fn shortcuts_submenu_rebinds_and_resets() {
             };
             e.update(cx, |v, cx| {
                 let count = shortcuts::SHORTCUTS.len();
-                v.activate_submenu_item(Submenu::Shortcuts, count, cx);
+                v.activate_shortcut_dialog_row(count, cx);
                 v.shortcut_keys == shortcuts::default_keys()
-                    && v.overlay == Some(Overlay::Menu)
-                    && v.submenu == Some(Submenu::Shortcuts)
+                    && v.overlay == Some(Overlay::Shortcuts)
             })
         })
         .expect("reset shortcuts");
     assert!(reset, "reset must restore default shortcuts");
+
+    // Esc closes the dialog.
+    send_key(&mut ctx, "escape");
+    let closed = ctx
+        .update_window(handle.into(), |view, _, cx| {
+            view.downcast::<PlayerView>()
+                .map(|e| e.read(cx).overlay.is_none())
+                .unwrap_or(false)
+        })
+        .unwrap_or(false);
+    assert!(closed, "Esc must close the shortcuts dialog");
 }
 
 /// M3U playlists: opening a playlist plays the first entry, EOF advances to
@@ -1893,7 +1918,38 @@ fn menu_hover_switches_submenus() {
                 return false;
             };
             e.update(cx, |v, cx| {
+                // Without audio/subtitle tracks those entries do not exist.
                 v.open_menu(None, cx);
+                let bare = v.visible_menu_items();
+                if bare.contains(&2) || bare.contains(&3) || bare.len() != 12 {
+                    return false;
+                }
+                v.hover_menu_item(2, cx);
+                if v.submenu.is_some() || v.menu_selected != 0 {
+                    return false;
+                }
+                // Add audio + subtitle tracks (as mpv reports them).
+                let track = |kind, id: i64| mpv_engine::Track {
+                    id,
+                    kind,
+                    index: 0,
+                    title: None,
+                    lang: None,
+                    codec: None,
+                    external: false,
+                    default: true,
+                    forced: false,
+                    width: None,
+                    height: None,
+                };
+                v.state.tracks = vec![
+                    track(mpv_engine::TrackKind::Audio, 1),
+                    track(mpv_engine::TrackKind::Subtitle, 2),
+                ];
+                let with_tracks = v.visible_menu_items();
+                if !with_tracks.contains(&2) || !with_tracks.contains(&3) {
+                    return false;
+                }
                 // Hover Audio → submenu appears, no click.
                 v.hover_menu_item(2, cx);
                 if !(v.overlay == Some(Overlay::Menu)
@@ -1919,17 +1975,29 @@ fn menu_hover_switches_submenus() {
                 if v.submenu.is_some() || v.menu_selected != 9 {
                     return false;
                 }
-                // Aspecto, Zoom, Playlist, Shortcuts switch on hover too.
+                // Aspecto, Playlist and Zoom switch on hover too; Zoom rows
+                // carry no shortcut text.
                 for (idx, kind) in [
                     (4, Submenu::Aspect),
                     (6, Submenu::Playlist),
                     (7, Submenu::Zoom),
-                    (8, Submenu::Shortcuts),
                 ] {
                     v.hover_menu_item(idx, cx);
                     if v.submenu != Some(kind) {
                         return false;
                     }
+                }
+                if v.submenu_rows(Submenu::Zoom)
+                    .iter()
+                    .any(|(label, _)| label.contains("Alt") || label.contains('+') && label.contains(" · "))
+                {
+                    return false;
+                }
+                // "Atajos de teclado" is not a submenu: it opens a dialog on
+                // click and hovering it closes any open flyout.
+                v.hover_menu_item(8, cx);
+                if v.submenu.is_some() || v.menu_selected != 8 {
+                    return false;
                 }
                 // Calidad de YouTube needs a probe; without one it shows no
                 // submenu.

@@ -31,7 +31,7 @@ impl PlayerView {
             Some(Overlay::QualityPicker) => self.render_quality_picker(cx),
             Some(Overlay::Resume) => self.render_resume(cx),
             Some(Overlay::About) => self.render_about(),
-            Some(Overlay::CaptureShortcut) => self.render_capture_shortcut(),
+            Some(Overlay::Shortcuts) => self.render_shortcuts_dialog(cx),
             None => div().into_any_element(),
         }
     }
@@ -209,52 +209,17 @@ impl PlayerView {
             return (SUBMENU_W, 12.0 + 24.0 + ROW_GAP + body + 8.0);
         }
         let rows = self.submenu_rows(kind).len();
-        let (width, per_col) = if kind == Submenu::Shortcuts {
-            (660.0, rows.div_ceil(2))
-        } else {
-            (SUBMENU_W, rows)
-        };
-        let body = per_col as f32 * SUBMENU_ROW_H
-            + per_col.saturating_sub(1) as f32 * ROW_GAP;
+        let body = rows as f32 * SUBMENU_ROW_H
+            + rows.saturating_sub(1) as f32 * ROW_GAP;
         // padding 12 + header 24 + panel gap 4 + body + safety margin.
-        (width, 12.0 + 24.0 + ROW_GAP + body + 8.0)
+        (SUBMENU_W, 12.0 + 24.0 + ROW_GAP + body + 8.0)
     }
 
     /// A submenu panel: header + rows, styled like the context menu.
     fn submenu_panel(&self, kind: Submenu, cx: &mut Context<Self>) -> AnyElement {
         let rows = self.submenu_rows_for(kind, cx);
-        let width = if kind == Submenu::Shortcuts {
-            660.0
-        } else {
-            SUBMENU_W
-        };
-        let body: AnyElement = if kind == Submenu::Shortcuts {
-            let half = rows.len().div_ceil(2);
-            let mut iter = rows.into_iter();
-            let left: Vec<AnyElement> = iter.by_ref().take(half).collect();
-            let right: Vec<AnyElement> = iter.collect();
-            div()
-                .flex()
-                .gap_4()
-                .items_start()
-                .child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .children(left),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .children(right),
-                )
-                .into_any_element()
-        } else if kind == Submenu::Playlist {
+        let width = SUBMENU_W;
+        let body: AnyElement = if kind == Submenu::Playlist {
             // Sliding window over the entries (+ fixed actions), so long
             // M3U/IPTV lists stay usable.
             let all = self.submenu_rows(kind);
@@ -336,8 +301,9 @@ impl PlayerView {
     fn render_menu(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         const MENU_W: f32 = 264.0;
         let row_h: f32 = 30.0;
-        let menu_h = row_h * MENU_ITEMS.len() as f32
-            + (MENU_ITEMS.len().saturating_sub(1)) as f32 * ROW_GAP
+        let visible = self.visible_menu_items();
+        let menu_h = row_h * visible.len() as f32
+            + visible.len().saturating_sub(1) as f32 * ROW_GAP
             + 12.0;
         let win_w = f32::from(window.bounds().size.width);
         let win_h = f32::from(window.bounds().size.height);
@@ -350,9 +316,10 @@ impl PlayerView {
         let x = (trigger_x - MENU_W).clamp(8.0, (win_w - MENU_W - 8.0).max(8.0));
         let y = (trigger_y - menu_h).clamp(8.0, (win_h - menu_h - 8.0).max(8.0));
 
-        let mut rows: Vec<AnyElement> = Vec::with_capacity(MENU_ITEMS.len());
-        for (i, (icon, label)) in MENU_ITEMS.iter().enumerate() {
-            let selected = i == self.menu_selected;
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(visible.len());
+        for (pos, &i) in visible.iter().enumerate() {
+            let (icon, label) = MENU_ITEMS[i];
+            let selected = pos == self.menu_selected;
             let has_submenu = PlayerView::menu_submenu(i).is_some();
             rows.push(
                 div()
@@ -373,8 +340,8 @@ impl PlayerView {
                     .on_mouse_move(cx.listener(move |this, _ev, _w, cx| {
                         this.hover_menu_item(i, cx);
                     }))
-                    .child(div().w(px(24.0)).text_center().child(*icon))
-                    .child(div().flex_1().child(*label))
+                    .child(div().w(px(24.0)).text_center().child(icon))
+                    .child(div().flex_1().child(label))
                     .when(has_submenu, |d| {
                         d.child(div().text_color(white().opacity(0.55)).child("›"))
                     })
@@ -505,10 +472,9 @@ impl PlayerView {
         )
     }
 
-    /// "Continue from where you left / start over" dialog.
+    /// "Continue from where you left / start over" dialog (kept terse).
     fn render_resume(&self, cx: &mut Context<Self>) -> AnyElement {
         let pos = self.resume_position.unwrap_or(0.0);
-        let name = self.current_name();
         let options = [
             format!("▶  Continuar desde {}", fmt_time(pos)),
             "↺  Iniciar de nuevo".to_string(),
@@ -544,24 +510,7 @@ impl PlayerView {
             .collect();
         overlay_shell(
             "¿Continuar la reproducción?",
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(
-                    div()
-                        .text_color(rgb(0xd0d0d0))
-                        .whitespace_normal()
-                        .child(format!("«{name}» se quedó en {}.", fmt_time(pos))),
-                )
-                .children(rows)
-                .child(
-                    div()
-                        .pt_2()
-                        .text_sm()
-                        .text_color(rgb(0x9a9a9a))
-                        .child("↑/↓ selecciona · Enter acepta · Esc = iniciar de nuevo"),
-                ),
+            div().flex().flex_col().gap_1().children(rows),
         )
     }
 
@@ -596,43 +545,141 @@ impl PlayerView {
         overlay_shell("Información de PlayIt", body)
     }
 
-    /// Prompt shown while waiting to capture a new shortcut combination.
-    fn render_capture_shortcut(&self) -> AnyElement {
-        let Some(index) = self.capture_shortcut else {
-            return div().into_any_element();
-        };
+    /// Shortcut editor dialog: two-column list of actions with their keys;
+    /// clicking / Enter starts capturing a new combination, plus a reset row.
+    fn render_shortcuts_dialog(&self, cx: &mut Context<Self>) -> AnyElement {
         let count = shortcuts::SHORTCUTS.len();
-        let spec = &shortcuts::SHORTCUTS[index.min(count.saturating_sub(1))];
-        let current = self
-            .shortcut_keys
-            .get(index)
-            .map(|k| shortcuts::pretty_key(k))
-            .unwrap_or_default();
-        overlay_shell(
-            "Nuevo atajo",
+        let capturing = self.capture_shortcut;
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(count);
+        for (i, spec) in shortcuts::SHORTCUTS.iter().enumerate() {
+            let key = self
+                .shortcut_keys
+                .get(i)
+                .map(|k| shortcuts::pretty_key(k))
+                .unwrap_or_default();
+            let highlighted = self.submenu_selected == i;
+            let is_capturing = capturing == Some(i);
+            rows.push(
+                div()
+                    .id(format!("shortcut-row-{i}"))
+                    .h(px(24.0))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .text_sm()
+                    .when(highlighted, |d| d.bg(white().opacity(0.16)))
+                    .when(is_capturing, |d| d.bg(rgb(0x2d4a63)))
+                    .hover(|s| s.bg(white().opacity(0.10)))
+                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        cx.stop_propagation();
+                        this.activate_shortcut_dialog_row(i, cx);
+                    }))
+                    .on_mouse_move(cx.listener(move |this, _ev, _w, cx| {
+                        if this.submenu_selected != i && this.capture_shortcut.is_none() {
+                            this.submenu_selected = i;
+                            cx.notify();
+                        }
+                    }))
+                    .child(div().flex_1().child(spec.label))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(if is_capturing {
+                                rgb(0x9ecbff)
+                            } else {
+                                rgb(0xd0d0d0)
+                            })
+                            .child(if is_capturing {
+                                "…".to_string()
+                            } else {
+                                key
+                            }),
+                    )
+                    .into_any_element(),
+            );
+        }
+        let half = rows.len().div_ceil(2);
+        let mut iter = rows.into_iter();
+        let left: Vec<AnyElement> = iter.by_ref().take(half).collect();
+        let right: Vec<AnyElement> = iter.collect();
+        let columns = div()
+            .flex()
+            .gap_4()
+            .items_start()
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .children(left),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .children(right),
+            );
+        let reset_selected = self.submenu_selected == count;
+        let reset = div()
+            .id("shortcut-reset")
+            .h(px(26.0))
+            .px_3()
+            .mt_1()
+            .flex()
+            .items_center()
+            .rounded(px(4.0))
+            .cursor_pointer()
+            .text_sm()
+            .when(reset_selected, |d| d.bg(white().opacity(0.16)))
+            .hover(|s| s.bg(white().opacity(0.10)))
+            .on_click(cx.listener(|this, _ev, _w, cx| {
+                cx.stop_propagation();
+                let idx = shortcuts::SHORTCUTS.len();
+                this.activate_shortcut_dialog_row(idx, cx);
+            }))
+            .on_mouse_move(cx.listener(|this, _ev, _w, cx| {
+                if this.capture_shortcut.is_none() {
+                    let idx = shortcuts::SHORTCUTS.len();
+                    if this.submenu_selected != idx {
+                        this.submenu_selected = idx;
+                        cx.notify();
+                    }
+                }
+            }))
+            .child("↺  Restablecer atajos");
+        let banner = match capturing {
+            Some(i) => format!(
+                "Pulsa la nueva combinación para «{}» · Esc cancela",
+                shortcuts::SHORTCUTS[i.min(count - 1)].label
+            ),
+            None => "Clic en un atajo para cambiarlo · ↑/↓ · Enter · Esc cierra".to_string(),
+        };
+        overlay_shell_w(
+            "Atajos de teclado",
+            760.0,
             div()
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child(div().child(format!("Acción: «{}»", spec.label)))
                 .child(
                     div()
                         .text_sm()
-                        .text_color(rgb(0x9a9a9a))
-                        .child(format!("Atajo actual: {current}")),
-                )
-                .child(
-                    div()
-                        .text_color(rgb(0x9ecbff))
+                        .text_color(if capturing.is_some() {
+                            rgb(0x9ecbff)
+                        } else {
+                            rgb(0x9a9a9a)
+                        })
                         .whitespace_normal()
-                        .child("Pulsa la nueva combinación de teclas…"),
+                        .child(banner),
                 )
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(0x9a9a9a))
-                        .child("Esc cancela"),
-                ),
+                .child(columns)
+                .child(reset),
         )
     }
 

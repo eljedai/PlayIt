@@ -18,8 +18,9 @@ reproducción y picture-in-picture.
   (`$XDG_DOWNLOAD_DIR`, p. ej. `~/Descargas`).
 - **Frame a frame**: avance/retroceso cuadro a cuadro (`, ` / `.` por
   defecto; pausa automática).
-- **Zoom**: submenú **Zoom** (acercar, alejar, restablecer) con atajos
-  `Alt + +` y `Alt + −` por defecto.
+- **Zoom**: submenú **Zoom** (acercar, alejar, restablecer), sin atajos en
+  sus etiquetas; los atajos por defecto son `Alt + +` y `Alt + −` y se
+  cambian desde el diálogo de atajos.
 - **Vídeo vertical y rotado**: los frames se rotan según los metadatos de
   orientación y se encajan centrados (pillarbox/letterbox) respetando su
   relación de aspecto. El render se hace al tamaño de la ventana, no a la
@@ -76,23 +77,28 @@ reproducción y picture-in-picture.
 - **Barra de controles translúcida** con seek bar arrastrable, que se
   auto-oculta: botones circulares centrados (−10 s, play/pausa, +10 s),
   tiempo a la izquierda y, a la derecha, silenciar, **slider de volumen**
-  arrastrable, iconos de **acceso rápido** (pista de audio, subtítulos, PiP
-  y pantalla completa, de línea) y botón de menú. **Doble clic** sobre el
-  vídeo también alterna pantalla completa.
+  arrastrable, iconos de **acceso rápido** y botón de menú. El icono de
+  **audio** solo aparece si el medio tiene pistas de audio y el de
+  **subtítulos** solo si tiene subtítulos (con las pistas que haya); PiP y
+  pantalla completa están siempre. **Doble clic** sobre el vídeo también
+  alterna pantalla completa.
 - **Menú contextual por submenús** (clic derecho, botón `⋮` o `Shift+F10`):
   - Abrir archivo… · Abrir URL / torrent…
-  - **Audio ›** · **Subtítulos ›** · **Relación de aspecto ›** (Auto, 16:9,
-    4:3, 1:1, 16:10, 2.35:1) · **Calidad de YouTube ›** · **Lista de
-    reproducción ›** · **Zoom ›** · **Atajos de teclado ›**
+  - **Audio ›** y **Subtítulos ›** (solo si el medio tiene esas pistas, con
+    las pistas que haya; incluyen «Sin audio» / «Sin subtítulos») ·
+    **Relación de aspecto ›** (Auto, 16:9, 4:3, 1:1, 16:10, 2.35:1) ·
+    **Calidad de YouTube ›** · **Lista de reproducción ›** · **Zoom ›**
   - Descargar vídeo · Estadísticas · Información de PlayIt · Ayuda · Salir
+  - **Atajos de teclado** abre un **diálogo** propio (no un submenú).
   Los submenús se despliegan junto al menú (flyout) **al pasar el ratón
   (hover)** sobre la entrada (también con clic o →), sin cambiar de pantalla;
   al pasar a otra entrada con submenú se cambia directamente, y sobre una sin
   submenú se cierra.
-- **Atajos de teclado editables**: el submenú **Atajos de teclado** lista
-  todos los atajos; al pulsar uno se captura la nueva combinación (si choca
-  con otra acción, se intercambian) y **Restablecer atajos** vuelve a los
-  valores por defecto. Se guardan en `$XDG_CONFIG_HOME/playit/shortcuts.json`
+- **Atajos de teclado editables**: el diálogo **Atajos de teclado** lista
+  todas las acciones en dos columnas con su tecla; al pulsar una (o Enter)
+  se captura la nueva combinación (si choca con otra acción, se intercambian;
+  Esc cancela la captura) y **Restablecer atajos** vuelve a los valores por
+  defecto. Se guardan en `$XDG_CONFIG_HOME/playit/shortcuts.json`
   (p. ej. `~/.config/playit/shortcuts.json`).
 - **Ctrl+V** pega del portapapeles y abre la URL/magnet/ruta; también se
   puede **arrastrar y soltar** archivos sobre la ventana (si se está
@@ -135,7 +141,7 @@ reproducción y picture-in-picture.
 | `Q`              | Salir                           |
 | `Esc`            | Cerrar overlay                  |
 
-Los atajos de teclado se pueden cambiar desde **Menú → Atajos de teclado ›**.
+Los atajos de teclado se cambian desde **Menú → Atajos de teclado** (diálogo).
 
 También se puede pasar una fuente como primer argumento:
 `playit <archivo|url|magnet|lista.m3u>`.

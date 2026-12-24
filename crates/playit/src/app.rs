@@ -69,8 +69,8 @@ pub(crate) enum Overlay {
     Resume,
     /// About / app information.
     About,
-    /// Waiting for the user to press a new shortcut combination.
-    CaptureShortcut,
+    /// Shortcut editor dialog (list + capture + reset).
+    Shortcuts,
 }
 
 /// Lists that can be shown as a flyout submenu or a quick popup.
@@ -82,7 +82,6 @@ pub(crate) enum Submenu {
     Subtitles,
     Zoom,
     Playlist,
-    Shortcuts,
 }
 
 /// Entries of the context menu: (icon, label). Order matters — the keyboard
@@ -292,7 +291,7 @@ impl PlayerView {
                 Some(Overlay::Submenu(kind)) => view.handle_quick_submenu_keystroke(kind, ev, cx),
                 Some(Overlay::QualityPicker) => view.handle_quality_picker_keystroke(ev, cx),
                 Some(Overlay::Resume) => view.handle_resume_keystroke(ev, cx),
-                Some(Overlay::CaptureShortcut) => view.handle_capture_keystroke(ev, cx),
+                Some(Overlay::Shortcuts) => view.handle_shortcuts_keystroke(ev, cx),
                 _ => false,
             });
             if handled {
@@ -635,7 +634,7 @@ impl PlayerView {
                 | Some(Overlay::Submenu(_))
                 | Some(Overlay::QualityPicker)
                 | Some(Overlay::Resume)
-                | Some(Overlay::CaptureShortcut)
+                | Some(Overlay::Shortcuts)
         ) {
             self.overlay = None;
         }
@@ -969,7 +968,6 @@ impl PlayerView {
             Submenu::Subtitles => "Subtítulos",
             Submenu::Zoom => "Zoom",
             Submenu::Playlist => "Lista de reproducción",
-            Submenu::Shortcuts => "Atajos de teclado",
         }
     }
 
@@ -1018,19 +1016,11 @@ impl PlayerView {
                 }
                 rows
             }
-            Submenu::Zoom => {
-                let key = |id: &str| {
-                    shortcuts::index_of(id)
-                        .and_then(|i| self.shortcut_keys.get(i))
-                        .map(|k| shortcuts::pretty_key(k))
-                        .unwrap_or_default()
-                };
-                vec![
-                    (format!("Acercar  ·  {}", key("zoom_in")), false),
-                    (format!("Alejar  ·  {}", key("zoom_out")), false),
-                    ("Restablecer zoom".to_string(), false),
-                ]
-            }
+            Submenu::Zoom => vec![
+                ("Acercar (zoom +)".to_string(), false),
+                ("Alejar (zoom −)".to_string(), false),
+                ("Restablecer zoom".to_string(), false),
+            ],
             Submenu::Playlist => {
                 let mut rows: Vec<(String, bool)> = self
                     .playlist
@@ -1046,22 +1036,6 @@ impl PlayerView {
                 rows.push(("＋ Añadir archivo actual".to_string(), false));
                 rows.push(("＋ Añadir archivo…".to_string(), false));
                 rows.push(("🗑 Vaciar lista".to_string(), false));
-                rows
-            }
-            Submenu::Shortcuts => {
-                let mut rows: Vec<(String, bool)> = shortcuts::SHORTCUTS
-                    .iter()
-                    .enumerate()
-                    .map(|(i, spec)| {
-                        let key = self
-                            .shortcut_keys
-                            .get(i)
-                            .map(|k| shortcuts::pretty_key(k))
-                            .unwrap_or_default();
-                        (format!("{}  ·  {key}", spec.label), false)
-                    })
-                    .collect();
-                rows.push(("↺ Restablecer atajos".to_string(), false));
                 rows
             }
         }
@@ -1095,17 +1069,34 @@ impl PlayerView {
             5 => Some(Submenu::Quality),
             6 => Some(Submenu::Playlist),
             7 => Some(Submenu::Zoom),
-            8 => Some(Submenu::Shortcuts),
             _ => None,
         }
+    }
+
+    /// Context-menu entries visible right now: Audio / Subtítulos only when
+    /// the current media actually has such tracks.
+    pub(crate) fn visible_menu_items(&self) -> Vec<usize> {
+        let has_audio = self.state.tracks_of(TrackKind::Audio).next().is_some();
+        let has_subtitles = self.state.tracks_of(TrackKind::Subtitle).next().is_some();
+        (0..MENU_ITEMS.len())
+            .filter(|i| match i {
+                2 => has_audio,
+                3 => has_subtitles,
+                _ => true,
+            })
+            .collect()
     }
 
     /// Mouse hover over a context-menu entry: highlight it and open (or
     /// switch) its flyout submenu immediately — no click needed. Hovering an
     /// entry without a submenu closes any open one.
     pub(crate) fn hover_menu_item(&mut self, index: usize, cx: &mut Context<Self>) {
-        let mut dirty = self.menu_selected != index;
-        self.menu_selected = index;
+        let visible = self.visible_menu_items();
+        let Some(pos) = visible.iter().position(|&i| i == index) else {
+            return;
+        };
+        let mut dirty = self.menu_selected != pos;
+        self.menu_selected = pos;
         let mut kind = Self::menu_submenu(index);
         if kind == Some(Submenu::Quality) && self.youtube_probe.is_none() {
             kind = None;
@@ -1129,7 +1120,11 @@ impl PlayerView {
     pub(crate) fn open_aspect_menu(&mut self, cx: &mut Context<Self>) {
         self.overlay = Some(Overlay::Menu);
         self.submenu = Some(Submenu::Aspect);
-        self.menu_selected = 4;
+        self.menu_selected = self
+            .visible_menu_items()
+            .iter()
+            .position(|&i| i == 4)
+            .unwrap_or(0);
         self.submenu_selected = self.current_submenu_index(Submenu::Aspect);
         self.activity(cx);
         cx.notify();
@@ -1218,24 +1213,6 @@ impl PlayerView {
                         self.set_toast("Lista de reproducción vaciada".to_string());
                         cx.notify();
                     }
-                }
-            }
-            Submenu::Shortcuts => {
-                let len = shortcuts::SHORTCUTS.len();
-                if index == len {
-                    self.shortcut_keys = shortcuts::default_keys();
-                    if let Err(e) = shortcuts::save_keys(&self.shortcut_keys) {
-                        log::warn!("no se guardaron los atajos: {e:#}");
-                    }
-                    shortcuts::apply(cx, &self.shortcut_keys);
-                    self.set_toast("Atajos restablecidos".to_string());
-                    self.submenu = Some(Submenu::Shortcuts);
-                    self.submenu_selected = 0;
-                    cx.notify();
-                } else if index < len {
-                    self.capture_shortcut = Some(index);
-                    self.overlay = Some(Overlay::CaptureShortcut);
-                    cx.notify();
                 }
             }
         }
@@ -1373,56 +1350,110 @@ impl PlayerView {
         cx.notify();
     }
 
-    // -- shortcut capture ----------------------------------------------------
+    // -- shortcuts dialog ----------------------------------------------------
 
-    fn handle_capture_keystroke(&mut self, ev: &KeystrokeEvent, cx: &mut Context<Self>) -> bool {
-        let ks = &ev.keystroke;
-        if ks.key == "escape" && !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.shift {
-            // Cancel: back to the shortcuts submenu.
+    /// Open the shortcut editor dialog with the first action highlighted.
+    pub(crate) fn open_shortcuts_dialog(&mut self, cx: &mut Context<Self>) {
+        self.submenu = None;
+        self.capture_shortcut = None;
+        self.submenu_selected = 0;
+        self.overlay = Some(Overlay::Shortcuts);
+        self.activity(cx);
+        cx.notify();
+    }
+
+    /// Activate row `index` of the shortcuts dialog: a shortcut row starts
+    /// capturing a new key; the last row resets the defaults.
+    pub(crate) fn activate_shortcut_dialog_row(&mut self, index: usize, cx: &mut Context<Self>) {
+        let len = shortcuts::SHORTCUTS.len();
+        if index == len {
             self.capture_shortcut = None;
-            self.overlay = Some(Overlay::Menu);
-            self.submenu = Some(Submenu::Shortcuts);
+            self.shortcut_keys = shortcuts::default_keys();
+            if let Err(e) = shortcuts::save_keys(&self.shortcut_keys) {
+                log::warn!("no se guardaron los atajos: {e:#}");
+            }
+            shortcuts::apply(cx, &self.shortcut_keys);
+            self.set_toast("Atajos restablecidos".to_string());
+            self.submenu_selected = len;
+            cx.notify();
+        } else if index < len {
+            self.capture_shortcut = Some(index);
+            self.submenu_selected = index;
+            cx.notify();
+        }
+    }
+
+    fn handle_shortcuts_keystroke(&mut self, ev: &KeystrokeEvent, cx: &mut Context<Self>) -> bool {
+        let ks = &ev.keystroke;
+        if let Some(index) = self.capture_shortcut {
+            // Capturing a new combination for action `index`.
+            if ks.key == "escape"
+                && !ks.modifiers.control
+                && !ks.modifiers.alt
+                && !ks.modifiers.shift
+            {
+                self.capture_shortcut = None;
+                cx.notify();
+                return true;
+            }
+            if ks.is_modifier_key() || ks.key.is_empty() {
+                return true;
+            }
+            let new_key = shortcuts::keystroke_to_string(ks);
+            if shortcuts::pretty_key(&new_key).is_empty() || index >= shortcuts::SHORTCUTS.len() {
+                return true;
+            }
+            // Keep bindings unique: swap with whichever action already uses it.
+            let old = self.shortcut_keys.get(index).cloned().unwrap_or_default();
+            if let Some(other) = self.shortcut_keys.iter().position(|k| *k == new_key) {
+                if other != index && other < self.shortcut_keys.len() {
+                    self.shortcut_keys[other] = old;
+                }
+            }
+            if index < self.shortcut_keys.len() {
+                self.shortcut_keys[index] = new_key.clone();
+            }
+            if let Err(e) = shortcuts::save_keys(&self.shortcut_keys) {
+                log::warn!("no se guardaron los atajos: {e:#}");
+            }
+            shortcuts::apply(cx, &self.shortcut_keys);
+            let label = shortcuts::SHORTCUTS[index].label;
+            self.set_toast(format!(
+                "Atajo de «{label}»: {}",
+                shortcuts::pretty_key(&new_key)
+            ));
+            self.capture_shortcut = None;
+            self.submenu_selected = index;
             cx.notify();
             return true;
         }
-        if ks.is_modifier_key() || ks.key.is_empty() {
-            // Wait for a real key.
-            return true;
-        }
-        let Some(index) = self.capture_shortcut.take() else {
-            return true;
-        };
-        let new_key = shortcuts::keystroke_to_string(ks);
-        if shortcuts::pretty_key(&new_key).is_empty() || index >= shortcuts::SHORTCUTS.len() {
-            return true;
-        }
-        // Keep bindings unique: swap with whichever action already uses it.
-        let old = self.shortcut_keys.get(index).cloned().unwrap_or_default();
-        if let Some(other) = self.shortcut_keys.iter().position(|k| *k == new_key) {
-            if other != index && other < self.shortcut_keys.len() {
-                self.shortcut_keys[other] = old;
+        let row_count = shortcuts::SHORTCUTS.len() + 1;
+        match ev.keystroke.key.as_str() {
+            "escape" => {
+                self.close_overlay(cx);
+                true
             }
+            "up" => {
+                if self.submenu_selected > 0 {
+                    self.submenu_selected -= 1;
+                    cx.notify();
+                }
+                true
+            }
+            "down" => {
+                if self.submenu_selected + 1 < row_count {
+                    self.submenu_selected += 1;
+                    cx.notify();
+                }
+                true
+            }
+            "enter" => {
+                let index = self.submenu_selected;
+                self.activate_shortcut_dialog_row(index, cx);
+                true
+            }
+            _ => false,
         }
-        if index < self.shortcut_keys.len() {
-            self.shortcut_keys[index] = new_key.clone();
-        }
-        if let Err(e) = shortcuts::save_keys(&self.shortcut_keys) {
-            log::warn!("no se guardaron los atajos: {e:#}");
-        }
-        shortcuts::apply(cx, &self.shortcut_keys);
-        // If an action that this keystroke now triggers had another binding,
-        // the swap above already moved it; show the updated list.
-        let label = shortcuts::SHORTCUTS[index].label;
-        self.set_toast(format!(
-            "Atajo de «{label}»: {}",
-            shortcuts::pretty_key(&new_key)
-        ));
-        self.overlay = Some(Overlay::Menu);
-        self.submenu = Some(Submenu::Shortcuts);
-        self.submenu_selected = index;
-        self.activity(cx);
-        cx.notify();
-        true
     }
 
     /// Label of the currently chosen aspect ratio (shown in stats).
@@ -1576,24 +1607,30 @@ impl PlayerView {
                 true
             }
             "down" => {
-                if self.menu_selected + 1 < MENU_ITEMS.len() {
+                let visible_len = self.visible_menu_items().len();
+                if self.menu_selected + 1 < visible_len {
                     self.menu_selected += 1;
                     cx.notify();
                 }
                 true
             }
             "right" => {
-                if Self::menu_submenu(self.menu_selected).is_some() {
-                    let index = self.menu_selected;
-                    self.activate_menu_item(index, cx);
+                let visible = self.visible_menu_items();
+                let Some(&item) = visible.get(self.menu_selected) else {
+                    return false;
+                };
+                if Self::menu_submenu(item).is_some() {
+                    self.activate_menu_item(item, cx);
                     true
                 } else {
                     false
                 }
             }
             "enter" => {
-                let index = self.menu_selected;
-                self.activate_menu_item(index, cx);
+                let visible = self.visible_menu_items();
+                if let Some(&item) = visible.get(self.menu_selected) {
+                    self.activate_menu_item(item, cx);
+                }
                 true
             }
             // Anything else (e.g. Ctrl+V) falls through to the global keymap.
@@ -1646,6 +1683,7 @@ impl PlayerView {
                 self.close_overlay(cx);
                 self.open_url_dialog(cx);
             }
+            8 => self.open_shortcuts_dialog(cx),
             9 => {
                 self.close_overlay(cx);
                 self.download_current(cx);

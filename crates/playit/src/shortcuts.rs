@@ -49,6 +49,7 @@ pub(crate) const SHORTCUTS: [ShortcutSpec; 26] = [
 ];
 
 /// Index of the entry whose stable id is `id`.
+#[cfg(test)]
 pub(crate) fn index_of(id: &str) -> Option<usize> {
     SHORTCUTS.iter().position(|s| s.id == id)
 }

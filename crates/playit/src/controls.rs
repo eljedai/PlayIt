@@ -247,34 +247,36 @@ impl PlayerView {
                         }),
                     ))
                     .child(self.render_volume_slider(cx))
-                    // Quick-access icons: audio track, subtitles, PiP,
-                    // fullscreen (double-click on the video does it too).
-                    .child(self.round_svg_button(
-                        ICON_AUDIO_TRACKS,
-                        px(SIDE_BTN),
-                        "btn-audio-tracks",
-                        audio_active,
-                        !has_audio,
-                        cx.listener(|this, _ev, _w, cx| {
-                            this.open_quick_submenu(Submenu::AudioTracks, cx);
-                        }),
-                    ))
-                    .child(self.round_svg_button(
-                        ICON_SUBTITLES,
-                        px(SIDE_BTN),
-                        "btn-subtitles",
-                        subtitles_active,
-                        !has_subtitles,
-                        cx.listener(|this, _ev, _w, cx| {
-                            this.open_quick_submenu(Submenu::Subtitles, cx);
-                        }),
-                    ))
+                    // Quick-access icons: audio track and subtitles only when
+                    // the media has such tracks; PiP and fullscreen always
+                    // (double-click on the video toggles fullscreen too).
+                    .when(has_audio, |d| {
+                        d.child(self.round_svg_button(
+                            ICON_AUDIO_TRACKS,
+                            px(SIDE_BTN),
+                            "btn-audio-tracks",
+                            audio_active,
+                            cx.listener(|this, _ev, _w, cx| {
+                                this.open_quick_submenu(Submenu::AudioTracks, cx);
+                            }),
+                        ))
+                    })
+                    .when(has_subtitles, |d| {
+                        d.child(self.round_svg_button(
+                            ICON_SUBTITLES,
+                            px(SIDE_BTN),
+                            "btn-subtitles",
+                            subtitles_active,
+                            cx.listener(|this, _ev, _w, cx| {
+                                this.open_quick_submenu(Submenu::Subtitles, cx);
+                            }),
+                        ))
+                    })
                     .child(self.round_svg_button(
                         ICON_PIP,
                         px(SIDE_BTN),
                         "btn-pip",
                         self.pip.is_some() || self.pip_pending,
-                        false,
                         cx.listener(|this, _ev, _w, cx| {
                             this.toggle_pip(cx);
                         }),
@@ -284,7 +286,6 @@ impl PlayerView {
                         px(SIDE_BTN),
                         "btn-fullscreen",
                         fullscreen,
-                        false,
                         cx.listener(|this, _ev, window, cx| {
                             window.toggle_fullscreen();
                             this.activity(cx);
@@ -380,26 +381,19 @@ impl PlayerView {
     }
 
     /// A circular icon button with an inline SVG icon (tinted white).
-    /// `active` highlights the button; `disabled` dims it but it still
-    /// responds (so an empty list can explain itself).
+    /// `active` highlights the button.
     fn round_svg_button(
         &self,
         icon: &'static [u8],
         size: Pixels,
         id: &'static str,
         active: bool,
-        disabled: bool,
         on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> AnyElement {
         let bg = if active {
             white().opacity(0.30)
         } else {
             white().opacity(0.12)
-        };
-        let fg = if disabled {
-            white().opacity(0.40)
-        } else {
-            white()
         };
         div()
             .id(id)
@@ -409,11 +403,11 @@ impl PlayerView {
             .flex()
             .items_center()
             .justify_center()
-            .text_color(fg)
+            .text_color(white())
             .cursor_pointer()
             .hover(|style| style.bg(white().opacity(0.24)))
             .on_click(on_click)
-            .child(svg().data(icon).size(px(20.0)).text_color(fg))
+            .child(svg().data(icon).size(px(20.0)).text_color(white()))
             .into_any_element()
     }
 
