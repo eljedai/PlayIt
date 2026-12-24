@@ -48,7 +48,6 @@ gpui::actions!([
     SpeedUp,
     ResetSpeed,
     ToggleStats,
-    ShowHelp,
     /// Open the context menu (right-click / menu button / Shift+F10).
     ShowMenu,
     /// Paste the clipboard contents and open them as media.

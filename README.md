@@ -88,7 +88,7 @@ reproducción y picture-in-picture.
     las pistas que haya; incluyen «Sin audio» / «Sin subtítulos») ·
     **Relación de aspecto ›** (Auto, 16:9, 4:3, 1:1, 16:10, 2.35:1) ·
     **Calidad de YouTube ›** · **Lista de reproducción ›** · **Zoom ›**
-  - Descargar vídeo · Estadísticas · Información de PlayIt · Ayuda · Salir
+  - Descargar vídeo · Estadísticas · Información de PlayIt · Salir
   - **Atajos de teclado** abre un **diálogo** propio (no un submenú).
   Los submenús se despliegan junto al menú (flyout) **al pasar el ratón
   (hover)** sobre la entrada (también con clic o →), sin cambiar de pantalla;
@@ -104,7 +104,7 @@ reproducción y picture-in-picture.
   puede **arrastrar y soltar** archivos sobre la ventana (si se está
   reproduciendo algo, cambia al nuevo; varios archivos crean una lista) y la
   **rueda del ratón** ajusta el volumen.
-- **Overlays**: pistas, ayuda (atajos en dos columnas), estadísticas, abrir
+- **Overlays**: pistas, estadísticas, abrir
   URL, selector de calidad de YouTube, diálogo de reanudar, información de la
   app, menú contextual con submenús y ventana PiP.
 - **Abrir archivo** usa el explorador **nativo** del escritorio
@@ -137,7 +137,6 @@ reproducción y picture-in-picture.
 | `[` / `]`        | Velocidad − / +                 |
 | `Backspace`      | Velocidad 1x                    |
 | `I`              | Estadísticas                    |
-| `?`              | Ayuda                           |
 | `Q`              | Salir                           |
 | `Esc`            | Cerrar overlay                  |
 
@@ -234,7 +233,7 @@ crates/
     main.rs       entry point, acciones globales, canal UI, ventana.
     app.rs        PlayerView: estado, eventos, submenús, acciones.
     controls.rs   barra de controles + seek bar + iconos rápidos.
-    overlays.rs   pistas / ayuda / stats / URL / menú y submenús / diálogos.
+    overlays.rs   pistas / stats / URL / menú y submenús / diálogos.
     native_dialog.rs selector de archivos nativo (portal → kdialog → zenity).
     youtube.rs    resolución de YouTube (innertube-rs, cliente MWEB) y calidades.
     torrent.rs    librqbit + servidor HTTP local (Range/206) + descarga.

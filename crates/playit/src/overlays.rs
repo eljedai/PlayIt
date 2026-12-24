@@ -24,7 +24,6 @@ impl PlayerView {
         match self.overlay {
             Some(Overlay::Url) => self.render_url_dialog(cx),
             Some(Overlay::Tracks) => self.render_tracks(cx),
-            Some(Overlay::Help) => self.render_help(cx),
             Some(Overlay::Stats) => self.render_stats(cx),
             Some(Overlay::Menu) => self.render_menu(window, cx),
             Some(Overlay::Submenu(kind)) => self.render_quick_submenu(kind, cx),
@@ -810,59 +809,6 @@ impl PlayerView {
     }
 
     // -- Help ---------------------------------------------------------------
-
-    fn render_help(&self, _cx: &mut Context<Self>) -> AnyElement {
-        let mut entries: Vec<(String, String)> = shortcuts::SHORTCUTS
-            .iter()
-            .enumerate()
-            .map(|(i, spec)| {
-                let key = self
-                    .shortcut_keys
-                    .get(i)
-                    .map(|k| shortcuts::pretty_key(k))
-                    .unwrap_or_default();
-                (key, spec.label.to_string())
-            })
-            .collect();
-        entries.push(("Rueda".into(), "Volumen ±2%".into()));
-        entries.push((
-            "Arrastrar".into(),
-            "Abrir archivos soltados (varios = lista)".into(),
-        ));
-        entries.push(("Doble clic".into(), "Pantalla completa".into()));
-        entries.push(("Clic derecho".into(), "Menú contextual".into()));
-
-        let column = |slice: &[(String, String)]| -> AnyElement {
-            div()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .children(slice.iter().map(|(key, desc)| {
-                    div()
-                        .flex()
-                        .gap_3()
-                        .text_sm()
-                        .child(
-                            div()
-                                .w(px(96.0))
-                                .flex_none()
-                                .text_color(rgb(0x9ecbff))
-                                .child(key.clone()),
-                        )
-                        .child(div().flex_1().child(desc.clone()))
-                        .into_any_element()
-                }))
-                .into_any_element()
-        };
-        let half = entries.len().div_ceil(2);
-        let columns = div()
-            .flex()
-            .gap_6()
-            .child(column(&entries[..half]))
-            .child(column(&entries[half..]));
-        overlay_shell_w("Ayuda — atajos de teclado", 900.0, columns)
-    }
 
     // -- Stats --------------------------------------------------------------
 

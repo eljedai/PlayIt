@@ -55,7 +55,6 @@ pub(crate) enum LoadedSource {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Overlay {
     Tracks,
-    Help,
     Stats,
     Url,
     /// Context menu (right-click, menu button, Shift+F10). May show a flyout
@@ -86,7 +85,7 @@ pub(crate) enum Submenu {
 
 /// Entries of the context menu: (icon, label). Order matters — the keyboard
 /// handler and [`PlayerView::activate_menu_item`] switch on these indices.
-pub(crate) const MENU_ITEMS: [(&str, &str); 14] = [
+pub(crate) const MENU_ITEMS: [(&str, &str); 13] = [
     ("📁", "Abrir archivo…"),
     ("🔗", "Abrir URL / torrent…"),
     ("🔊", "Audio"),
@@ -99,7 +98,6 @@ pub(crate) const MENU_ITEMS: [(&str, &str); 14] = [
     ("⬇", "Descargar vídeo"),
     ("📊", "Estadísticas"),
     ("ℹ", "Información de PlayIt"),
-    ("❓", "Ayuda"),
     ("🚪", "Salir"),
 ];
 
@@ -277,7 +275,7 @@ impl PlayerView {
 
         // Modals capture keystrokes before the global keymap sees them. This
         // interceptor is registered once; it no-ops unless a text/list modal is
-        // open (Tracks/Help/Stats let keys fall through to normal actions).
+        // open (Tracks/Stats let keys fall through to normal actions).
         let weak = cx.weak_entity();
         cx.intercept_keystrokes(move |ev, _window, cx| {
             let Some(view) = weak.upgrade() else { return };
@@ -1698,11 +1696,6 @@ impl PlayerView {
                 self.overlay = Some(Overlay::About);
                 cx.notify();
             }
-            12 => {
-                self.submenu = None;
-                self.overlay = Some(Overlay::Help);
-                cx.notify();
-            }
             _ => cx.quit(),
         }
     }
@@ -1994,10 +1987,6 @@ impl PlayerView {
                 } else {
                     Some(Overlay::Stats)
                 };
-                cx.notify();
-            }))
-            .on_action(cx.listener(|this, _: &crate::ShowHelp, _w, cx| {
-                this.overlay = Some(Overlay::Help);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &crate::CloseOverlay, _w, cx| {

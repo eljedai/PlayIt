@@ -147,25 +147,6 @@ fn renders_player_ui_offscreen() {
         .join("../../target/tmp/ui-headless-aspect.png");
     aspect_img.save(&aspect_out).expect("failed to save screenshot");
 
-    // Help overlay capture (verifies the shortcut table still fits).
-    ctx.update_window(handle.into(), |view, _, cx| {
-        if let Ok(e) = view.downcast::<PlayerView>() {
-            e.update(cx, |v, cx| {
-                v.overlay = Some(crate::app::Overlay::Help);
-                cx.notify();
-            });
-        }
-    })
-    .expect("failed to open help");
-    ctx.update_window(handle.into(), |_, _, _| {})
-        .expect("failed to draw");
-    let help_img = ctx
-        .capture_screenshot(handle.into())
-        .expect("failed to capture screenshot");
-    let help_out = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target/tmp/ui-headless-help.png");
-    help_img.save(&help_out).expect("failed to save screenshot");
-
     // The letterbox math itself: a 4:3 image contained in a 16:9 box must be
     // pillar-boxed (720x540 centered). This pins the fit logic independently
     // of the (headless) rasterizer.
@@ -1921,7 +1902,7 @@ fn menu_hover_switches_submenus() {
                 // Without audio/subtitle tracks those entries do not exist.
                 v.open_menu(None, cx);
                 let bare = v.visible_menu_items();
-                if bare.contains(&2) || bare.contains(&3) || bare.len() != 12 {
+                if bare.contains(&2) || bare.contains(&3) || bare.len() != 11 {
                     return false;
                 }
                 v.hover_menu_item(2, cx);

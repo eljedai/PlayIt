@@ -19,7 +19,7 @@ pub(crate) struct ShortcutSpec {
     pub default_key: &'static str,
 }
 
-pub(crate) const SHORTCUTS: [ShortcutSpec; 26] = [
+pub(crate) const SHORTCUTS: [ShortcutSpec; 25] = [
     ShortcutSpec { id: "toggle_play", label: "Reproducir / pausar", default_key: "space" },
     ShortcutSpec { id: "seek_backward", label: "Retroceder 10 s", default_key: "left" },
     ShortcutSpec { id: "seek_forward", label: "Avanzar 10 s", default_key: "right" },
@@ -41,7 +41,6 @@ pub(crate) const SHORTCUTS: [ShortcutSpec; 26] = [
     ShortcutSpec { id: "speed_up", label: "Velocidad +", default_key: "]" },
     ShortcutSpec { id: "reset_speed", label: "Velocidad 1x", default_key: "backspace" },
     ShortcutSpec { id: "toggle_stats", label: "Estadísticas", default_key: "i" },
-    ShortcutSpec { id: "show_help", label: "Ayuda", default_key: "?" },
     ShortcutSpec { id: "show_menu", label: "Menú contextual", default_key: "shift-f10" },
     ShortcutSpec { id: "paste", label: "Pegar y abrir", default_key: "ctrl-v" },
     ShortcutSpec { id: "quit", label: "Salir", default_key: "q" },
@@ -130,10 +129,9 @@ fn binding(index: usize, key: &'static str) -> KeyBinding {
         18 => KeyBinding::new(key, c::SpeedUp, None),
         19 => KeyBinding::new(key, c::ResetSpeed, None),
         20 => KeyBinding::new(key, c::ToggleStats, None),
-        21 => KeyBinding::new(key, c::ShowHelp, None),
-        22 => KeyBinding::new(key, c::ShowMenu, None),
-        23 => KeyBinding::new(key, c::Paste, None),
-        24 => KeyBinding::new(key, c::Quit, None),
+        21 => KeyBinding::new(key, c::ShowMenu, None),
+        22 => KeyBinding::new(key, c::Paste, None),
+        23 => KeyBinding::new(key, c::Quit, None),
         _ => KeyBinding::new(key, c::CloseOverlay, None),
     }
 }
