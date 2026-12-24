@@ -17,6 +17,8 @@ smol = "2"
 env_logger = "0.11"
 futures = "0.3"
 image = "0.25"
+# YouTube resolution without yt-dlp (InnerTube API client).
+innertube-rs = "0.14"
 libc = "0.2"
 log = "0.4"
 serde = { version = "1", features = ["derive"] }

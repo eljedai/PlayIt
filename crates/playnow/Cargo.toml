@@ -21,6 +21,7 @@ gpui.workspace = true
 # are never mapped.
 gpui_platform = { workspace = true, features = ["wayland", "x11"] }
 image.workspace = true
+innertube-rs.workspace = true
 libc.workspace = true
 log.workspace = true
 mpv-engine = { path = "../mpv-engine" }

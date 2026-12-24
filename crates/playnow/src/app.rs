@@ -21,6 +21,11 @@ pub(crate) enum UiEvent {
     Toast(String),
     /// A path chosen by the native file chooser (portal/kdialog/zenity).
     FilePicked(String),
+    /// A YouTube URL was resolved on the helper thread: (load generation,
+    /// stream). The generation guards against stale results — if the user
+    /// started another load while the resolve was in flight, the UI thread
+    /// ignores the event.
+    YoutubeResolved(u64, youtube::YoutubeStream),
 }
 
 /// Which modal (if any) is presented over the video.
@@ -84,6 +89,15 @@ pub(crate) struct PlayerView {
     pub(crate) menu_pos: Option<Point<Pixels>>,
     /// Keyboard-highlighted entry of the context menu.
     pub(crate) menu_selected: usize,
+    /// Audio-only URL to attach with `audio-add` once the pending file is
+    /// loaded (YouTube: video and audio arrive as separate streams).
+    pending_audio: Option<String>,
+    /// Bumped on every [`PlayerView::begin_load`]; carried by async load
+    /// results so stale ones (user started something newer) are dropped.
+    load_gen: u64,
+    /// Display-name override for the current media (YouTube title), shown
+    /// by [`PlayerView::current_name`] instead of the URL basename.
+    media_label: Option<String>,
 }
 
 impl PlayerView {
@@ -114,6 +128,9 @@ impl PlayerView {
             volume_dragging: false,
             menu_pos: None,
             menu_selected: 0,
+            pending_audio: None,
+            load_gen: 0,
+            media_label: None,
         };
 
         // Drive the UI from the engine/helper channel. The future is polled on
@@ -175,6 +192,17 @@ impl PlayerView {
                 self.begin_load(&path);
                 cx.notify();
             }
+            UiEvent::YoutubeResolved(generation, stream) => {
+                // A newer load may have started while we were resolving;
+                // dropping the stale result avoids hijacking it.
+                if generation != self.load_gen {
+                    return;
+                }
+                self.media_label = stream.title;
+                self.pending_audio = stream.audio_url;
+                self.player.load(&stream.playback_url);
+                cx.notify();
+            }
         }
     }
 
@@ -192,6 +220,15 @@ impl PlayerView {
             }
             Event::FileLoaded => {
                 self.state = self.player.state();
+                // YouTube: the audio-only stream is attached as an external
+                // track now that the (video-only) file is loaded. mpv keeps
+                // both streams in sync by itself. `audio-file` is NOT an
+                // option settable through the API — it is a CLI/config-only
+                // alias — so `audio-add` is the only runtime path.
+                if let Some(audio) = self.pending_audio.take() {
+                    log::info!("adjuntando pista de audio externa (YouTube)");
+                    self.player.raw_command(&["audio-add", &audio]);
+                }
                 let name = self.current_name();
                 self.set_toast(format!("Reproduciendo: {name}"));
                 cx.notify();
@@ -256,6 +293,9 @@ impl PlayerView {
 
     /// Display name for the current media (title, else file name, else path).
     fn current_name(&self) -> String {
+        if let Some(t) = &self.media_label {
+            return t.clone();
+        }
         if let Some(t) = &self.state.media_title {
             return t.clone();
         }
@@ -290,13 +330,19 @@ impl PlayerView {
             return;
         }
 
+        // Any new load invalidates pending async results (YouTube resolves,
+        // torrent metadata) and the state derived from the previous media.
+        self.load_gen += 1;
+        self.pending_audio = None;
+        self.media_label = None;
+
         // Torrent: magnet link or a path to a .torrent file.
         if source.starts_with("magnet:") || source.ends_with(".torrent") {
             self.load_torrent(source);
             return;
         }
 
-        // YouTube: resolve a direct stream URL with yt-dlp first.
+        // YouTube: resolve video+audio stream URLs (innertube-rs) first.
         if youtube::is_youtube_url(source) {
             self.load_youtube(source);
             return;
@@ -309,19 +355,15 @@ impl PlayerView {
     }
 
     fn load_youtube(&mut self, url: &str) {
-        let player = self.player.clone();
         let ui_tx = self.ui_tx.clone();
         let url = url.to_string();
+        let generation = self.load_gen;
         self.set_toast("Resolviendo YouTube…".to_string());
         std::thread::Builder::new()
             .name("youtube".into())
             .spawn(move || match youtube::resolve(&url) {
                 Ok(stream) => {
-                    player.load(&stream.playback_url);
-                    let _ = ui_tx.unbounded_send(UiEvent::Toast(format!(
-                        "YouTube: {}",
-                        stream.title.unwrap_or_else(|| url.clone())
-                    )));
+                    let _ = ui_tx.unbounded_send(UiEvent::YoutubeResolved(generation, stream));
                 }
                 Err(e) => {
                     let _ = ui_tx.unbounded_send(UiEvent::Toast(format!("YouTube: {e}")));

@@ -17,7 +17,9 @@ zoom, relación de aspecto, YouTube y torrents.
 - **Zoom por pasos** y **paneo**, más **ciclo de relación de aspecto**
   (auto, 16:9, 4:3, 1:1, 16:10, 2.35:1).
 - **Velocidad de reproducción** (0.1x pasos, reset a 1x).
-- **YouTube**: resuelve el stream con `yt-dlp` y lo reproduce directamente.
+- **YouTube**: resuelve el stream sin `yt-dlp` (API InnerTube vía
+  `innertube-rs`): vídeo y audio llegan como flujos separados y mpv los
+  reproduce sincronizados. `yt-dlp` queda como respaldo opcional.
 - **Torrents**: streaming desde enlaces *magnet*, archivos `.torrent` o URLs,
   usando `librqbit` servido por un servidor HTTP local con soporte `Range`.
 - **Barra de controles translúcida** con seek bar arrastrable, que se
@@ -71,7 +73,9 @@ También se puede pasar una fuente como primer argumento:
 
 - **Rust** (edición 2024) y un compositor **Wayland** o **X11**.
 - **libmpv** (mpv ≥ 0.32 con `--render`/libmpv API; probado con mpv 0.42).
-- **yt-dlp** (opcional, solo para YouTube): `pip install --user yt-dlp`.
+- Para YouTube no hace falta nada extra (resolución InnerTube incrustada vía
+  `innertube-rs`); `yt-dlp` se usa solo como respaldo si la instalación
+  existe: `pip install --user yt-dlp`.
 - Para torrents no hace falta nada extra (van incrustados vía `librqbit`).
 
 ## Compilar y ejecutar
@@ -102,7 +106,8 @@ motor real, rasteriza off-screen con el renderer wgpu y guarda un PNG en
 
 - El render es **software** (`vo=libmpv`, formato `bgr0`): en 4K/HEVC el uso de
   CPU es mayor que con un renderizador GPU.
-- YouTube requiere `yt-dlp` instalado.
+- YouTube se resuelve con la API InnerTube (cliente MWEB); si YouTube cambia
+  algo, el respaldo es `yt-dlp` (no instalado por defecto).
 - El streaming de torrents sirve el **archivo mayor** del torrent (casi siempre
   el vídeo); la selección de pista se hace una vez reproducido.
 - En patrones sintéticos muy saturados (p. ej. `testsrc2`) el conversor de color

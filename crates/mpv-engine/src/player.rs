@@ -196,7 +196,8 @@ enum Command {
     /// `None` resets to "auto" (container aspect).
     SetAspect { aspect: Option<String> },
     SetProperty { name: String, value: String },
-    /// Sets an mpv *option* (read at load time, e.g. `audio-file`).
+    /// Sets an mpv *option* (consumed at load time; CLI-only aliases like
+    /// `audio-file` are rejected by mpv).
     SetOption { name: String, value: String },
     RawCommand { args: Vec<String> },
     Shutdown,
@@ -409,9 +410,11 @@ impl Player {
         });
     }
 
-    /// Sets an mpv *option* (string form). Unlike properties, options are
-    /// consumed when the next file is loaded — e.g. `audio-file` attaches a
-    /// synchronized secondary audio track to the upcoming `loadfile`.
+    /// Sets an mpv *option* (string form). Unlike properties, most options
+    /// are consumed when the next file is loaded. Note that CLI/config-only
+    /// aliases such as `audio-file`/`sub-file` are rejected here ("option not
+    /// found"); attach extra audio/subtitle tracks at runtime with
+    /// [`Player::raw_command`] (`audio-add`/`sub-add`) instead.
     pub fn set_option(&self, name: &str, value: &str) {
         self.send(Command::SetOption {
             name: name.to_string(),
