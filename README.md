@@ -20,7 +20,16 @@ zoom, relación de aspecto, YouTube y torrents.
 - **YouTube**: resuelve el stream con `yt-dlp` y lo reproduce directamente.
 - **Torrents**: streaming desde enlaces *magnet*, archivos `.torrent` o URLs,
   usando `librqbit` servido por un servidor HTTP local con soporte `Range`.
-- **Barra de controles** con seek bar arrastrable, que se auto-oculta.
+- **Barra de controles translúcida** con seek bar arrastrable, que se
+  auto-oculta: botones circulares centrados (−10 s, play/pausa, +10 s),
+  tiempo a la izquierda y, a la derecha, silenciar, **slider de volumen**
+  arrastrable y botón de menú.
+- **Menú contextual** (clic derecho, botón `⋮` o `Shift+F10`) con el resto
+  de las opciones: abrir archivo, URL/torrent, pegar, pistas, aspecto, zoom,
+  estadísticas, ayuda y salir.
+- **Ctrl+V** pega del portapapeles y abre la URL/magnet/ruta; también se
+  puede **arrastrar y soltar** un archivo sobre la ventana para abrirlo, y la
+  **rueda del ratón** ajusta el volumen.
 - **Overlays**: pistas, ayuda (atajos), estadísticas, abrir URL y navegador de
   archivos.
 - **Toasts** de estado y título de ventana sincronizado con el medio.
@@ -30,8 +39,13 @@ zoom, relación de aspecto, YouTube y torrents.
 | Tecla            | Acción                          |
 | ---------------- | ------------------------------- |
 | `Espacio`        | Reproducir / pausar             |
-| `←` / `→`        | Retroceder / avanzar 5 s        |
-| `↑` / `↓`        | Volumen ±5%                     |
+| `←` / `→`        | Retroceder / avanzar 10 s       |
+| `↑` / `↓`        | Volumen ±2%                     |
+| `Ctrl+V`         | Pegar y abrir (URL, magnet, ruta) |
+| `Clic derecho`   | Menú contextual                 |
+| `Shift+F10`      | Menú contextual (teclado)       |
+| Rueda            | Volumen ±2.5%                   |
+| Arrastrar archivo| Abrir al soltarlo               |
 | `M`              | Silenciar                       |
 | `F`              | Pantalla completa               |
 | `S`              | Captura (PNG)                   |

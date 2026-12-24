@@ -105,6 +105,28 @@ fn renders_player_ui_offscreen() {
         .join(name);
     img.save(&out).expect("failed to save screenshot");
 
+    // Open the context menu over the video and capture it too, so the menu
+    // layout is verified without needing synthetic mouse input.
+    ctx.update_window(handle.into(), |view, _, cx| {
+        view.downcast::<PlayerView>().map(|e| {
+            e.update(cx, |v, cx| {
+                v.overlay = Some(crate::app::Overlay::Menu);
+                v.menu_selected = 2;
+                cx.notify();
+            })
+        })
+    })
+    .expect("failed to open the menu");
+    ctx.update_window(handle.into(), |_, _, _| {})
+        .expect("failed to draw");
+    let menu_img = ctx
+        .capture_screenshot(handle.into())
+        .expect("failed to capture screenshot");
+    let menu_out = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/tmp/")
+        .join("ui-headless-menu.png");
+    menu_img.save(&menu_out).expect("failed to save screenshot");
+
     // The letterbox math itself: a 4:3 image contained in a 16:9 box must be
     // pillar-boxed (720x540 centered). This pins the fit logic independently
     // of the (headless) rasterizer.
