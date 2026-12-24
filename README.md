@@ -147,12 +147,14 @@ También se puede pasar una fuente como primer argumento:
 
 ## Información de la app
 
-- **Nombre**: PlayIt
-- **Versión**: 1.0.0
-- **Desarrollado por**: El Jedai
-- **Betatester**: Brau Tecno
+El diálogo **Información de PlayIt** (Menú → Información de PlayIt) muestra
+solo:
 
-También visible en **Menú → Información de PlayIt**.
+```
+PlayIt 1.0.0
+Desarrollado por: El Jedai
+Betatester: Brau Tecno
+```
 
 ## Requisitos
 

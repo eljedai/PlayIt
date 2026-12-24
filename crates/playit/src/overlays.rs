@@ -516,31 +516,13 @@ impl PlayerView {
     /// Information about the application.
     fn render_about(&self) -> AnyElement {
         let version = env!("CARGO_PKG_VERSION");
-        let rows = [
-            ("Nombre", "PlayIt"),
-            ("Versión", version),
-            ("Desarrollado por", "El Jedai"),
-            ("Betatester", "Brau Tecno"),
-        ];
         let body = div()
             .flex()
             .flex_col()
             .gap_2()
-            .children(rows.into_iter().map(|(k, v)| {
-                div()
-                    .flex()
-                    .gap_3()
-                    .child(div().w(px(160.0)).text_color(rgb(0x9ecbff)).child(k))
-                    .child(div().flex_1().child(v.to_string()))
-                    .into_any_element()
-            }))
-            .child(
-                div()
-                    .pt_3()
-                    .text_sm()
-                    .text_color(rgb(0x9a9a9a))
-                    .child("Reproductor multimedia para Linux con GPUI + libmpv."),
-            );
+            .child(format!("PlayIt {version}"))
+            .child("Desarrollado por: El Jedai")
+            .child("Betatester: Brau Tecno");
         overlay_shell("Información de PlayIt", body)
     }
 
