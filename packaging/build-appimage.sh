@@ -15,6 +15,11 @@ if [[ -z "$FFMPEG_BIN" || ! -x "$FFMPEG_BIN" ]]; then
   exit 1
 fi
 
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "error: se necesita python3 para empaquetar dependencias absolutas" >&2
+  exit 1
+fi
+
 mkdir -p "$TOOLS_DIR"
 APPIMAGETOOL="$TOOLS_DIR/appimagetool-x86_64.AppImage"
 LINUXDEPLOY="$TOOLS_DIR/linuxdeploy-x86_64.AppImage"
@@ -57,9 +62,37 @@ APPIMAGE_EXTRACT_AND_RUN=1 "$LINUXDEPLOY" \
   --icon-file "$ROOT/packaging/playit.png" \
   --custom-apprun "$ROOT/packaging/AppRun"
 
+# libmpv puede declarar dependencias con ruta absoluta (p. ej. /usr/lib/libmujs.so)
+# que linuxdeploy no copia. Empaquétalas y quita la ruta absoluta.
+python3 "$ROOT/packaging/bundle-absolute-deps.py" "$APPDIR"
+
 test -f "$APPDIR/usr/lib/libmpv.so.2"
 test -x "$APPDIR/usr/bin/ffmpeg"
-LD_LIBRARY_PATH="$APPDIR/usr/lib" "$APPDIR/usr/bin/ffmpeg" -version >/dev/null 2>&1
+LD_LIBRARY_PATH="$APPDIR/usr/lib:$APPDIR/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+  "$APPDIR/usr/bin/ffmpeg" -version >/dev/null 2>&1
+
+echo "Verificando dependencias..."
+MISSING=0
+while IFS= read -r -d '' elf; do
+  if ! head -c 4 "$elf" | grep -q $'\x7fELF'; then
+    continue
+  fi
+  if ! deps="$(LD_LIBRARY_PATH="$APPDIR/usr/lib:$APPDIR/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ldd "$elf" 2>&1)"; then
+    echo "error: no se pudo analizar $elf:" >&2
+    echo "$deps" >&2
+    MISSING=1
+    continue
+  fi
+  if grep -q 'not found' <<<"$deps"; then
+    echo "error: faltan bibliotecas para $elf:" >&2
+    grep 'not found' <<<"$deps" >&2
+    MISSING=1
+  fi
+done < <(find "$APPDIR/usr/bin" "$APPDIR/usr/lib" -type f -print0)
+if [[ "$MISSING" -ne 0 ]]; then
+  echo "error: el AppImage tiene dependencias sin resolver" >&2
+  exit 1
+fi
 
 mkdir -p "$OUT_DIR"
 echo "Generando AppImage..."
